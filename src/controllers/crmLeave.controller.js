@@ -1763,14 +1763,13 @@ async function getFlowHierarchy(req, res, next) {
     const liveDesig = (callerStaff.designation || req.staff?.designation || '').toLowerCase();
     const livePerms = parsePermissions(callerStaff.permissions || req.staff?.permissions);
 
-    const isMD = ['ADMIN', 'SUPER_ADMIN', 'MD', 'CFO'].includes(liveRole) || livePerms.includes('*');
-    const isCFO = liveRole === 'CFO' || liveDesig.includes('cfo') || liveDesig.includes('chief financial officer');
-    const canMonitorFlow = isMD || isCFO || livePerms.includes('leaves_flow') || livePerms.includes('leaves_flow_view') || livePerms.includes('leaves_monitor');
+    const isMD = ['ADMIN', 'SUPER_ADMIN', 'MD'].includes(liveRole) || livePerms.includes('*');
+    const canMonitorFlow = isMD || livePerms.includes('leaves_flow') || livePerms.includes('leaves_flow_view') || livePerms.includes('leaves_monitor');
 
     if (!canMonitorFlow) {
       return res.status(403).json({
         success: false,
-        message: 'Access restricted: Only MD, Admin, CFO, and authorized flow monitors can view company flow hierarchy.',
+        message: 'Access restricted: Only Management with flow permission can view company flow hierarchy.',
       });
     }
 
@@ -1911,12 +1910,11 @@ async function updateFlowHierarchy(req, res, next) {
     const desigLower = (callerStaff.designation || req.staff?.designation || '').toLowerCase();
     const perms = parsePermissions(callerStaff.permissions || req.staff?.permissions);
 
-    const canManage = ['ADMIN', 'SUPER_ADMIN', 'MD', 'HR', 'GENERAL_MANAGER', 'GM', 'SALES_HEAD', 'CFO'].includes(roleUpper) ||
-                      perms.includes('*') || perms.includes('leaves_manage') || perms.includes('leaves_gm') ||
-                      desigLower.includes('general manager') || desigLower.includes('gm');
+    const canManage = ['ADMIN', 'SUPER_ADMIN', 'MD'].includes(roleUpper) ||
+                      perms.includes('*') || perms.includes('leaves_flow') || perms.includes('leaves_flow_edit');
 
     if (!canManage) {
-      return res.status(403).json({ success: false, message: 'Unauthorized. Only MD, Admin, HR, or GM can update approval flow hierarchy.' });
+      return res.status(403).json({ success: false, message: 'Unauthorized. Only Management with flow permission can update approval flow hierarchy.' });
     }
 
     const employeeId = req.params.id;
