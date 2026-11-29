@@ -744,6 +744,8 @@ async function getLeaves(req, res, next) {
     const livePerms = parsePermissions(callerStaff.permissions || req.staff?.permissions);
 
     const isMD = ['ADMIN', 'SUPER_ADMIN', 'MD', 'CFO'].includes(liveRole) || livePerms.includes('*');
+    const isCFO = liveRole === 'CFO' || liveDesig.includes('cfo') || liveDesig.includes('chief financial officer');
+    const canMonitorFlow = isMD || isCFO || livePerms.includes('leaves_flow') || livePerms.includes('leaves_flow_view') || livePerms.includes('leaves_monitor');
     const isHR = isMD || liveRole === 'HR' || livePerms.includes('leaves_manage');
     const isGM = liveRole === 'GENERAL_MANAGER' || liveRole === 'GM' || liveDesig.includes('general manager') || liveDesig.includes('gm') || livePerms.includes('leaves_gm');
     const isDocHead = liveRole === 'DOC_HEAD' || liveRole === 'DOCUMENTATION_HEAD' || liveDesig.includes('doc head') || liveDesig.includes('documentation head') || livePerms.includes('leaves_doc_head');
@@ -823,8 +825,18 @@ async function getLeaves(req, res, next) {
         where.push('1=0');
       }
     } else if (status && status !== 'ALL') {
-      where.push('la.status = ?');
-      params.push(status);
+      if (!canMonitorFlow && status !== 'APPROVED') {
+        where.push('(la.status = ? AND la.employee_id = ?)');
+        params.push(status, callerId);
+      } else {
+        where.push('la.status = ?');
+        params.push(status);
+      }
+    } else if (!canMonitorFlow) {
+      // Non-flow monitors (GM, TL, Doc Head, Sales Head, general staff)
+      // can ONLY see approved leaves for roster/register, or their own applied leaves
+      where.push('(la.status = ? OR la.employee_id = ?)');
+      params.push('APPROVED', callerId);
     }
 
     if (date) {
@@ -959,6 +971,21 @@ async function getLeaves(req, res, next) {
 async function getLeaveById(req, res, next) {
   try {
     const leaveId = req.params.id;
+    const callerId = req.staff?.id;
+
+    const [callerProfile] = await pool.query(
+      `SELECT id, role, designation, permissions FROM staff_users WHERE id = ?`,
+      [callerId]
+    );
+    const callerStaff = callerProfile[0] || {};
+    const liveRole = (callerStaff.role || req.staff?.role || '').toUpperCase();
+    const liveDesig = (callerStaff.designation || req.staff?.designation || '').toLowerCase();
+    const livePerms = parsePermissions(callerStaff.permissions || req.staff?.permissions);
+
+    const isMD = ['ADMIN', 'SUPER_ADMIN', 'MD', 'CFO'].includes(liveRole) || livePerms.includes('*');
+    const isCFO = liveRole === 'CFO' || liveDesig.includes('cfo') || liveDesig.includes('chief financial officer');
+    const canMonitorFlow = isMD || isCFO || livePerms.includes('leaves_flow') || livePerms.includes('leaves_flow_view') || livePerms.includes('leaves_monitor');
+
     const [rows] = await pool.query(
       `SELECT la.*, s.phone_number as employeePhone, s.email as employeeEmail, s.branch_location as branch
        FROM leave_applications la
@@ -971,9 +998,44 @@ async function getLeaveById(req, res, next) {
       return res.status(404).json({ success: false, message: 'Leave application not found' });
     }
 
+    const row = rows[0];
+    const isAppliedPerson = Number(row.employee_id) === Number(callerId);
+
+    const formatted = formatLeaveRow(row);
+    // If not MD/Admin/CFO/flow monitor AND not the applicant themselves:
+    // Hide prior/future stage approval audit details so approvers only see applicant & request info
+    if (!canMonitorFlow && !isAppliedPerson) {
+      delete formatted.tlApprovedName;
+      delete formatted.tl_approved_name;
+      delete formatted.tlComments;
+      delete formatted.tl_comments;
+      delete formatted.tlStatus;
+      delete formatted.tl_status;
+      delete formatted.salesHeadApprovedName;
+      delete formatted.sales_head_approved_name;
+      delete formatted.salesHeadComments;
+      delete formatted.sales_head_comments;
+      delete formatted.salesHeadStatus;
+      delete formatted.sales_head_status;
+      delete formatted.docHeadApprovedName;
+      delete formatted.doc_head_approved_name;
+      delete formatted.docHeadComments;
+      delete formatted.doc_head_comments;
+      delete formatted.docHeadStatus;
+      delete formatted.doc_head_status;
+      delete formatted.gmApprovedName;
+      delete formatted.gm_approved_name;
+      delete formatted.gmComments;
+      delete formatted.gm_comments;
+      delete formatted.hrApprovedName;
+      delete formatted.hr_approved_name;
+      delete formatted.hrComments;
+      delete formatted.hr_comments;
+    }
+
     return res.status(200).json({
       success: true,
-      data: formatLeaveRow(rows[0]),
+      data: formatted,
     });
   } catch (err) {
     next(err);
@@ -1691,6 +1753,27 @@ async function getMonthlyLeaveSummary(req, res, next) {
  */
 async function getFlowHierarchy(req, res, next) {
   try {
+    const callerId = req.staff?.id;
+    const [callerProfile] = await pool.query(
+      `SELECT id, role, designation, permissions FROM staff_users WHERE id = ?`,
+      [callerId]
+    );
+    const callerStaff = callerProfile[0] || {};
+    const liveRole = (callerStaff.role || req.staff?.role || '').toUpperCase();
+    const liveDesig = (callerStaff.designation || req.staff?.designation || '').toLowerCase();
+    const livePerms = parsePermissions(callerStaff.permissions || req.staff?.permissions);
+
+    const isMD = ['ADMIN', 'SUPER_ADMIN', 'MD', 'CFO'].includes(liveRole) || livePerms.includes('*');
+    const isCFO = liveRole === 'CFO' || liveDesig.includes('cfo') || liveDesig.includes('chief financial officer');
+    const canMonitorFlow = isMD || isCFO || livePerms.includes('leaves_flow') || livePerms.includes('leaves_flow_view') || livePerms.includes('leaves_monitor');
+
+    if (!canMonitorFlow) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access restricted: Only MD, Admin, CFO, and authorized flow monitors can view company flow hierarchy.',
+      });
+    }
+
     const today = new Date().toISOString().slice(0, 10);
 
     const [staffRows] = await pool.query(`
