@@ -877,7 +877,85 @@ async function updateVisitorRefreshment(req, res) {
 }
 
 /**
- * 6. GET /visitors/reports/summary
+ * 7. PATCH /visitors/:id/exit
+ * Front Office staff or Managers mark visitor exit time
+ */
+async function updateVisitorExit(req, res) {
+  try {
+    const callerId = req.staff?.id;
+    if (!callerId) {
+      return res.status(401).json({ success: false, message: 'Authentication required' });
+    }
+
+    const caller = await getCallerStaff(callerId);
+    if (!caller) {
+      return res.status(404).json({ success: false, message: 'Staff user profile not found' });
+    }
+
+    const visitorId = req.params.id;
+    const { outTime, exit_time } = req.body;
+    const finalOutTime = (outTime || exit_time || '').trim();
+
+    if (!finalOutTime) {
+      return res.status(400).json({
+        success: false,
+        message: 'Exit time is required',
+      });
+    }
+
+    const [existing] = await pool.query('SELECT * FROM visitors WHERE id = ? LIMIT 1', [visitorId]);
+    if (existing.length === 0) {
+      return res.status(404).json({ success: false, message: 'Visitor record not found' });
+    }
+
+    const visitor = existing[0];
+
+    // Branch check for non-MD
+    if (!caller.isMD && visitor.branch_name && caller.branch && visitor.branch_name !== caller.branch) {
+      return res.status(403).json({
+        success: false,
+        message: `Access denied: You can only update visitors for your branch (${caller.branch})`,
+      });
+    }
+
+    // Update exit time
+    await pool.query(
+      'UPDATE visitors SET out_time = ?, updated_at = NOW() WHERE id = ?',
+      [finalOutTime, visitorId]
+    );
+
+    // Audit log
+    await pool.query(
+      `INSERT INTO visitor_ticket_history (
+        visitor_id, ticket_id, action, old_status, new_status, remarks,
+        updated_by_id, updated_by_name, updated_by_role
+      ) VALUES (?, ?, 'EXIT_MARKED', ?, ?, ?, ?, ?, ?)`,
+      [
+        visitor.id,
+        visitor.ticket_id,
+        visitor.ticket_status,
+        visitor.ticket_status,
+        `Visitor exit marked at ${finalOutTime}`,
+        caller.id,
+        caller.full_name,
+        caller.role || 'Staff',
+      ]
+    );
+
+    const [updatedRows] = await pool.query('SELECT * FROM visitors WHERE id = ?', [visitor.id]);
+    return res.status(200).json({
+      success: true,
+      message: `Exit time marked at ${finalOutTime}`,
+      data: formatVisitor(updatedRows[0]),
+    });
+  } catch (err) {
+    console.error('Error in updateVisitorExit:', err);
+    return res.status(500).json({ success: false, message: err.message || 'Error marking exit time' });
+  }
+}
+
+/**
+ * 8. GET /visitors/reports/summary
  * Consolidated reports and KPIs across branches or scoped by manager branch
  */
 async function getVisitorSummaryReport(req, res) {
@@ -1034,6 +1112,7 @@ module.exports = {
   getVisitorById,
   updateVisitorConclusion,
   updateVisitorRefreshment,
+  updateVisitorExit,
   closeVisitorTicket,
   getVisitorSummaryReport,
 };

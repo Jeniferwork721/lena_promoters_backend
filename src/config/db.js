@@ -1324,6 +1324,8 @@ async function initializeDatabase() {
         \`registered_by_name\` VARCHAR(150) NOT NULL,
         \`visit_date\` DATE NOT NULL,
         \`visit_time\` VARCHAR(20) NOT NULL,
+        \`in_time\` VARCHAR(20) NULL COMMENT 'Auto-calculated entry time when visitor enters',
+        \`out_time\` VARCHAR(20) NULL COMMENT 'Exit time (set after refreshment update)',
         \`ticket_status\` ENUM('Open', 'In Progress', 'Follow-up Required', 'Completed', 'Closed') NOT NULL DEFAULT 'Open',
         \`conclusion\` VARCHAR(60) NULL,
         \`conclusion_remarks\` TEXT NULL,
@@ -1378,6 +1380,20 @@ async function initializeDatabase() {
     } catch (_) {}
 
     // Note: Mock coupon seeding disabled to retain only real applicant and verified coupon entries.
+
+    // Add in_time and out_time columns if they don't exist
+    try {
+      const [cols] = await connection.query('SHOW COLUMNS FROM `visitors`');
+      const colNames = cols.map((c) => c.Field);
+      if (!colNames.includes('in_time')) {
+        await connection.query('ALTER TABLE `visitors` ADD COLUMN `in_time` VARCHAR(20) NULL COMMENT "Auto-calculated entry time when visitor enters"');
+      }
+      if (!colNames.includes('out_time')) {
+        await connection.query('ALTER TABLE `visitors` ADD COLUMN `out_time` VARCHAR(20) NULL COMMENT "Exit time (set after refreshment update)"');
+      }
+    } catch (err) {
+      console.log('ℹ️ Could not verify/add in_time and out_time columns to visitors table');
+    }
 
   } catch (err) {
     const errorDetail = err.code || err.message || 'ECONNREFUSED';
