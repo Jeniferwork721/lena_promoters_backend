@@ -712,7 +712,7 @@ async function getLeaves(req, res, next) {
 
     // Dynamically resolve caller's team lead / management context
     const [callerProfile] = await pool.query(
-      `SELECT id, team_id, managed_teams, role, permissions FROM staff_users WHERE id = ?`,
+      `SELECT id, team_id, managed_teams, role, designation, department, branch_location, permissions FROM staff_users WHERE id = ?`,
       [callerId]
     );
     const callerStaff = callerProfile[0] || {};
@@ -748,8 +748,16 @@ async function getLeaves(req, res, next) {
     const canMonitorFlow = isMD || isCFO || livePerms.includes('leaves_flow') || livePerms.includes('leaves_flow_view') || livePerms.includes('leaves_monitor');
     const isHR = isMD || liveRole === 'HR' || livePerms.includes('leaves_manage');
     const isGM = liveRole === 'GENERAL_MANAGER' || liveRole === 'GM' || liveDesig.includes('general manager') || liveDesig.includes('gm') || livePerms.includes('leaves_gm');
-    const isDocHead = liveRole === 'DOC_HEAD' || liveRole === 'DOCUMENTATION_HEAD' || liveDesig.includes('doc head') || liveDesig.includes('documentation head') || livePerms.includes('leaves_doc_head');
-    const isSalesHead = liveRole === 'SALES_HEAD' || liveDesig.includes('sales head') || livePerms.includes('leaves_sales_head');
+    const isDocHead = ['DOC_HEAD', 'DOCUMENTATION_HEAD', 'DOC_MANAGER', 'DOCUMENTATION_MANAGER'].includes(liveRole) ||
+                      liveDesig.includes('doc head') ||
+                      liveDesig.includes('documentation head') ||
+                      liveDesig.includes('doc manager') ||
+                      liveDesig.includes('documentation manager') ||
+                      livePerms.includes('leaves_doc_head');
+    const isSalesHead = ['SALES_HEAD', 'SALES_MANAGER', 'HEAD_MANAGER', 'MANAGER'].includes(liveRole) ||
+                        liveDesig.includes('sales head') ||
+                        liveDesig.includes('sales manager') ||
+                        livePerms.includes('leaves_sales_head');
     const isLead = leadTeamIds.size > 0 || ['LEAD', 'TEAM_LEAD'].includes(liveRole) || livePerms.includes('leaves_lead') || livePerms.includes('reports_own_team');
     const canApprovePermissions = isMD || isHR || livePerms.includes('permissions_approve') || livePerms.includes('leaves_manage');
 
@@ -1068,8 +1076,16 @@ async function approveLeave(req, res, next) {
     const isMD = ['ADMIN', 'SUPER_ADMIN', 'MD', 'CFO'].includes(roleUpper) || livePerms.includes('*');
     const isHR = isMD || roleUpper === 'HR' || livePerms.includes('leaves_manage');
     const isGM = roleUpper === 'GENERAL_MANAGER' || roleUpper === 'GM' || desigLower.includes('general manager') || desigLower.includes('gm') || livePerms.includes('leaves_gm');
-    const isDocHead = roleUpper === 'DOC_HEAD' || roleUpper === 'DOCUMENTATION_HEAD' || desigLower.includes('doc head') || desigLower.includes('documentation head') || livePerms.includes('leaves_doc_head');
-    const isSalesHead = roleUpper === 'SALES_HEAD' || desigLower.includes('sales head') || livePerms.includes('leaves_sales_head');
+    const isDocHead = ['DOC_HEAD', 'DOCUMENTATION_HEAD', 'DOC_MANAGER', 'DOCUMENTATION_MANAGER'].includes(roleUpper) ||
+                      desigLower.includes('doc head') ||
+                      desigLower.includes('documentation head') ||
+                      desigLower.includes('doc manager') ||
+                      desigLower.includes('documentation manager') ||
+                      livePerms.includes('leaves_doc_head');
+    const isSalesHead = ['SALES_HEAD', 'SALES_MANAGER', 'HEAD_MANAGER', 'MANAGER'].includes(roleUpper) ||
+                        desigLower.includes('sales head') ||
+                        desigLower.includes('sales manager') ||
+                        livePerms.includes('leaves_sales_head');
 
     const [leadTeamRows] = await pool.query(`SELECT id FROM teams WHERE lead_id = ?`, [callerId]);
     const leadTeamIds = new Set();
@@ -1334,8 +1350,16 @@ async function rejectLeave(req, res, next) {
     const isMD = ['ADMIN', 'SUPER_ADMIN', 'MD', 'CFO'].includes(roleUpper) || livePerms.includes('*');
     const isHR = isMD || roleUpper === 'HR' || livePerms.includes('leaves_manage');
     const isGM = roleUpper === 'GENERAL_MANAGER' || roleUpper === 'GM' || desigLower.includes('general manager') || desigLower.includes('gm') || livePerms.includes('leaves_gm');
-    const isDocHead = roleUpper === 'DOC_HEAD' || roleUpper === 'DOCUMENTATION_HEAD' || desigLower.includes('doc head') || desigLower.includes('documentation head') || livePerms.includes('leaves_doc_head');
-    const isSalesHead = roleUpper === 'SALES_HEAD' || desigLower.includes('sales head') || livePerms.includes('leaves_sales_head');
+    const isDocHead = ['DOC_HEAD', 'DOCUMENTATION_HEAD', 'DOC_MANAGER', 'DOCUMENTATION_MANAGER'].includes(roleUpper) ||
+                      desigLower.includes('doc head') ||
+                      desigLower.includes('documentation head') ||
+                      desigLower.includes('doc manager') ||
+                      desigLower.includes('documentation manager') ||
+                      livePerms.includes('leaves_doc_head');
+    const isSalesHead = ['SALES_HEAD', 'SALES_MANAGER', 'HEAD_MANAGER', 'MANAGER'].includes(roleUpper) ||
+                        desigLower.includes('sales head') ||
+                        desigLower.includes('sales manager') ||
+                        livePerms.includes('leaves_sales_head');
 
     const [leadTeamRows] = await pool.query(`SELECT id FROM teams WHERE lead_id = ?`, [callerId]);
     const leadTeamIds = new Set();
@@ -1475,7 +1499,7 @@ async function getMonthlyLeaveSummary(req, res, next) {
     const roleUpper = (req.staff?.role || '').toUpperCase();
 
     const [callerProfile] = await pool.query(
-      `SELECT id, team_id, managed_teams, role, permissions FROM staff_users WHERE id = ?`,
+      `SELECT id, team_id, managed_teams, role, designation, department, branch_location, permissions FROM staff_users WHERE id = ?`,
       [callerId]
     );
     const callerStaff = callerProfile[0] || {};
@@ -1530,10 +1554,23 @@ async function getMonthlyLeaveSummary(req, res, next) {
 
     const teamIdList = [...leadTeamIds].filter(Boolean);
 
+    const liveRole = (callerStaff.role || req.staff?.role || '').toUpperCase();
+    const liveDesig = (callerStaff.designation || req.staff?.designation || '').toLowerCase();
+
     const isMD = ['ADMIN', 'SUPER_ADMIN', 'MD'].includes(roleUpper) || perms.includes('*');
     const isHR = isMD || roleUpper === 'HR' || perms.includes('leaves_manage') || actingHR;
     const isGM = isHR || roleUpper === 'GENERAL_MANAGER' || perms.includes('leaves_gm') || actingGM;
-    const isLead = !isGM && (
+    const isDocHead = ['DOC_HEAD', 'DOCUMENTATION_HEAD', 'DOC_MANAGER', 'DOCUMENTATION_MANAGER'].includes(liveRole) ||
+                      liveDesig.includes('doc head') ||
+                      liveDesig.includes('documentation head') ||
+                      liveDesig.includes('doc manager') ||
+                      liveDesig.includes('documentation manager') ||
+                      perms.includes('leaves_doc_head');
+    const isSalesHead = ['SALES_HEAD', 'SALES_MANAGER', 'HEAD_MANAGER', 'MANAGER'].includes(liveRole) ||
+                        liveDesig.includes('sales head') ||
+                        liveDesig.includes('sales manager') ||
+                        perms.includes('leaves_sales_head');
+    const isLead = !isGM && !isDocHead && !isSalesHead && (
       leadTeamIds.size > 0 ||
       ['LEAD', 'TEAM_LEAD'].includes(roleUpper) ||
       perms.includes('reports_own_team') ||
@@ -1553,8 +1590,8 @@ async function getMonthlyLeaveSummary(req, res, next) {
 
     if (isHR || isMD) {
       // HR/MD sees all active staff
-    } else if (isGM) {
-      // GM sees company staff
+    } else if (isGM || isSalesHead || isDocHead) {
+      // GM / Sales Head / Doc Head sees company staff
     } else if (isLead) {
       const matchStaffIds = [callerId, ...delegatedLeadIds];
       const matchPlaceholders = matchStaffIds.map(() => '?').join(',');
@@ -1827,8 +1864,16 @@ async function getFlowHierarchy(req, res, next) {
       const desigLower = (s.designation || '').toLowerCase();
 
       const isTL = ['LEAD', 'TEAM_LEAD'].includes(roleUpper) || perms.includes('leaves_lead') || perms.includes('reports_own_team');
-      const isSalesHead = ['SALES_HEAD'].includes(roleUpper) || perms.includes('leaves_sales_head');
-      const isDocHead = ['DOC_HEAD', 'DOCUMENTATION_HEAD'].includes(roleUpper) || desigLower.includes('doc head') || desigLower.includes('documentation head') || perms.includes('leaves_doc_head');
+      const isSalesHead = ['SALES_HEAD', 'SALES_MANAGER', 'HEAD_MANAGER', 'MANAGER'].includes(roleUpper) ||
+                          desigLower.includes('sales head') ||
+                          desigLower.includes('sales manager') ||
+                          perms.includes('leaves_sales_head');
+      const isDocHead = ['DOC_HEAD', 'DOCUMENTATION_HEAD', 'DOC_MANAGER', 'DOCUMENTATION_MANAGER'].includes(roleUpper) ||
+                        desigLower.includes('doc head') ||
+                        desigLower.includes('documentation head') ||
+                        desigLower.includes('doc manager') ||
+                        desigLower.includes('documentation manager') ||
+                        perms.includes('leaves_doc_head');
       const isGM = ['GENERAL_MANAGER', 'GM'].includes(roleUpper) || desigLower.includes('general manager') || desigLower.includes('gm') || perms.includes('leaves_gm');
       const isHR = ['ADMIN', 'SUPER_ADMIN', 'MD', 'HR', 'CFO'].includes(roleUpper) || perms.includes('*') || perms.includes('leaves_manage');
 

@@ -208,8 +208,10 @@ async function getCallerStaff(staffId) {
 
   const isMD = roleUpper === 'MD' || roleUpper === 'ADMIN' || roleUpper === 'SUPER_ADMIN' || perms.includes('*');
   const isManager = isMD || roleUpper === 'SALES_HEAD' || roleUpper === 'GENERAL_MANAGER' ||
-                    roleUpper === 'IT_HEAD' || perms.includes('visitors_manage');
-  const isFrontOffice = isManager || perms.includes('visitors_front_office') || perms.includes('front_office') || perms.includes('visitor_desk');
+                    roleUpper === 'IT_HEAD' || roleUpper === 'HR' || perms.includes('visitors_manage');
+  const isFrontOffice = isManager || roleUpper === 'FRONT_OFFICE' || roleUpper === 'RECEPTION' || roleUpper === 'RECEPTIONIST' ||
+                        desig.includes('front office') || desig.includes('frontoffice') || desig.includes('reception') ||
+                        perms.includes('visitors_front_office') || perms.includes('front_office') || perms.includes('frontoffice') || perms.includes('visitor_desk') || perms.includes('visitors');
   const canViewAllBranches = isMD || roleUpper === 'GENERAL_MANAGER' || roleUpper === 'IT_HEAD' || perms.includes('*') || perms.includes('all_branches');
 
   return {
@@ -1106,6 +1108,52 @@ async function getVisitorSummaryReport(req, res) {
   }
 }
 
+/**
+ * Get all active staff names for visitor entry "person to meet" dropdown
+ * Only returns staff names (no passwords, sensitive data)
+ */
+async function getStaffNames(req, res) {
+  try {
+    const callerId = req.staff?.id;
+    if (!callerId) {
+      return res.status(401).json({ success: false, message: 'Authentication required' });
+    }
+
+    const caller = await getCallerStaff(callerId);
+    if (!caller) {
+      return res.status(404).json({ success: false, message: 'Staff user profile not found' });
+    }
+
+    // Staff can see all active staff users for visitor entry
+    // MD can see all, team leads can see their team + self, regular staff can see all for selection
+    const [rows] = await pool.query(
+      `SELECT id, employee_id, full_name, branch_location, role, designation, department
+       FROM staff_users 
+       WHERE is_active = 1
+       ORDER BY full_name ASC`
+    );
+
+    const staffList = rows.map(r => ({
+      id: String(r.id),
+      employeeId: r.employee_id || '',
+      name: r.full_name || '',
+      branch: r.branch_location || '',
+      role: r.role || '',
+      designation: r.designation || '',
+      department: r.department || '',
+    }));
+
+    return res.status(200).json({
+      success: true,
+      data: staffList,
+      count: staffList.length,
+    });
+  } catch (err) {
+    console.error('Error in getStaffNames:', err);
+    return res.status(500).json({ success: false, message: err.message || 'Error fetching staff names' });
+  }
+}
+
 module.exports = {
   registerVisitor,
   getVisitors,
@@ -1115,4 +1163,5 @@ module.exports = {
   updateVisitorExit,
   closeVisitorTicket,
   getVisitorSummaryReport,
+  getStaffNames,
 };

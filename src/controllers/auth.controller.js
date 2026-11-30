@@ -29,6 +29,8 @@ async function issueTokens(user, userType = 'STAFF') {
         employeeId: user.employee_id,
         fullName: user.full_name,
         role: user.role,
+        designation: user.designation || '',
+        department: user.department || '',
         branch: user.branch_location,
         permissions: user.permissions
           ? (typeof user.permissions === 'string' ? parseJsonSafe(user.permissions, []) : user.permissions)
