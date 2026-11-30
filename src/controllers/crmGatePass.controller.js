@@ -663,14 +663,68 @@ async function recordReturn(req, res, next) {
   try {
     const id = req.params.id;
     const callerId = req.staff?.id;
-    const callerName = req.staff?.fullName || req.staff?.name || 'Admin / Security';
-    const { actualReturnTime, remarks } = req.body;
+    if (!callerId) {
+      return res.status(401).json({ success: false, message: 'Authentication required' });
+    }
 
-    const returnTime = actualReturnTime || new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+    const [staffRows] = await pool.query(
+      'SELECT id, full_name, role, permissions FROM staff_users WHERE id = ? LIMIT 1',
+      [callerId]
+    );
+    const callerStaff = staffRows[0] || {};
+    const callerName = callerStaff.full_name || req.staff?.fullName || req.staff?.name || 'Staff';
+    const perms = parsePermissions(callerStaff.permissions ?? req.staff?.permissions);
+    const roleUpper = (callerStaff.role || req.staff?.role || '').toUpperCase();
+
+    const activeDelegations = await getActiveDelegations(callerId);
+    let actingHR = false;
+    activeDelegations.forEach((d) => {
+      const dRole = (d.delegatorRole || '').toUpperCase();
+      const dPerms = d.delegatorPermissions || [];
+      if (['ADMIN', 'SUPER_ADMIN', 'MD', 'HR'].includes(dRole) || dPerms.includes('*') || dPerms.includes('leaves_manage') || dPerms.includes('gatepass_approve')) {
+        actingHR = true;
+      }
+    });
+
+    const isAuthorizedDesk =
+      ['ADMIN', 'SUPER_ADMIN', 'MD', 'HR', 'HUMAN_RESOURCE', 'HR_MANAGER'].includes(roleUpper) ||
+      perms.includes('*') ||
+      perms.includes('leaves_manage') ||
+      perms.includes('gatepass_approve') ||
+      perms.includes('gatepass_manage') ||
+      actingHR;
+
+    const { actualReturnTime, returnTime: bodyReturnTime, remarks } = req.body || {};
+
+    const returnTime =
+      (actualReturnTime || bodyReturnTime || '').toString().trim() ||
+      new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
 
     const [rows] = await pool.query('SELECT * FROM gate_passes WHERE id = ?', [id]);
     if (rows.length === 0) {
       return res.status(404).json({ success: false, message: 'Gate pass not found' });
+    }
+
+    const gp = rows[0];
+    const isOwner = Number(gp.employee_id) === Number(callerId);
+    if (!isOwner && !isAuthorizedDesk) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied: You can only mark your own gate pass as returned.',
+      });
+    }
+
+    if (gp.approval_status === 'RETURNED') {
+      return res.status(400).json({
+        success: false,
+        message: 'Gate pass is already marked as returned.',
+      });
+    }
+    if (!['APPROVED', 'OUT'].includes(gp.approval_status)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Only approved gate passes can be marked as returned.',
+      });
     }
 
     await pool.query(
@@ -687,7 +741,7 @@ async function recordReturn(req, res, next) {
 
     return res.status(200).json({
       success: true,
-      message: 'Return recorded successfully.',
+      message: isOwner ? 'Your return has been recorded successfully.' : 'Return recorded successfully.',
       data: {
         id,
         actualReturnTime: returnTime,
