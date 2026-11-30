@@ -225,6 +225,22 @@ async function getCallerStaff(staffId) {
   };
 }
 
+function isAssignedVisitorStaff(visitor, caller) {
+  if (!visitor || !caller) return false;
+  if (visitor.person_to_meet_id && Number(visitor.person_to_meet_id) === Number(caller.id)) {
+    return true;
+  }
+  if (visitor.registered_by_id && Number(visitor.registered_by_id) === Number(caller.id)) {
+    return true;
+  }
+  const meetName = (visitor.person_to_meet || '').trim().toLowerCase();
+  const callerName = (caller.full_name || '').trim().toLowerCase();
+  if (meetName && callerName && (meetName === callerName || meetName.includes(callerName))) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * 1. POST /visitors
  * Register a new visitor & auto-create visitor ticket
@@ -424,7 +440,7 @@ async function getVisitors(req, res) {
     // 2. Branch scoping:
     // Users with canViewAllBranches (MD, GM, IT Head) can view all or filter by specific branch.
     // Branch managers and front office default to their branch.
-    if (caller.canViewAllBranches) {
+    if (caller.canViewAllBranches || isRegularStaff) {
       if (branch && branch !== 'ALL') {
         conditions.push('v.branch_name = ?');
         params.push(branch.trim());
@@ -547,9 +563,10 @@ async function getVisitorById(req, res) {
     }
 
     const visitor = formatVisitor(rows[0]);
+    const isAssigned = isAssignedVisitorStaff(rows[0], caller);
 
-    // Branch scoping check
-    if (!caller.isMD && visitor.branchName !== caller.branch) {
+    // Branch scoping check (always allow if caller is assigned to this visitor)
+    if (!caller.isMD && !isAssigned && visitor.branchName !== caller.branch) {
       return res.status(403).json({ success: false, message: 'Access denied to visitor records outside your branch' });
     }
 
@@ -592,14 +609,6 @@ async function updateVisitorConclusion(req, res) {
       return res.status(404).json({ success: false, message: 'Staff user profile not found' });
     }
 
-    // Business Rule: Front Office staff, Managers, and MD can conclude and update visitor tickets
-    if (!caller.isFrontOffice && !caller.isManager && !caller.isMD) {
-      return res.status(403).json({
-        success: false,
-        message: 'Access denied: You do not have permission to update visitor conclusions',
-      });
-    }
-
     const { id } = req.params;
     const [rows] = await pool.query('SELECT * FROM visitors WHERE id = ?', [id]);
     if (rows.length === 0) {
@@ -607,9 +616,18 @@ async function updateVisitorConclusion(req, res) {
     }
 
     const visitor = rows[0];
+    const isAssigned = isAssignedVisitorStaff(visitor, caller);
 
-    // Branch check for non-MD
-    if (!caller.isMD && visitor.branch_name && caller.branch && visitor.branch_name !== caller.branch) {
+    // Business Rule: Front Office staff, Managers, MD, or the assigned person-to-meet / registrant can conclude and update visitor tickets
+    if (!caller.isFrontOffice && !caller.isManager && !caller.isMD && !isAssigned) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied: You do not have permission to update visitor conclusions',
+      });
+    }
+
+    // Branch check for non-MD (allow if caller is the assigned person to meet)
+    if (!caller.isMD && !isAssigned && visitor.branch_name && caller.branch && visitor.branch_name !== caller.branch) {
       return res.status(403).json({ success: false, message: `Access denied: You can only manage visitors from your branch (${caller.branch})` });
     }
 
@@ -725,14 +743,6 @@ async function closeVisitorTicket(req, res) {
       return res.status(404).json({ success: false, message: 'Staff user profile not found' });
     }
 
-    // Business Rule: Front Office staff, Managers, and MD can close visitor tickets
-    if (!caller.isFrontOffice && !caller.isManager && !caller.isMD) {
-      return res.status(403).json({
-        success: false,
-        message: 'Access denied: You do not have permission to close visitor tickets',
-      });
-    }
-
     const { id } = req.params;
     const [rows] = await pool.query('SELECT * FROM visitors WHERE id = ?', [id]);
     if (rows.length === 0) {
@@ -740,9 +750,18 @@ async function closeVisitorTicket(req, res) {
     }
 
     const visitor = rows[0];
+    const isAssigned = isAssignedVisitorStaff(visitor, caller);
 
-    // Branch check for non-MD
-    if (!caller.isMD && visitor.branch_name && caller.branch && visitor.branch_name !== caller.branch) {
+    // Business Rule: Front Office staff, Managers, MD, or the assigned person-to-meet / registrant can close visitor tickets
+    if (!caller.isFrontOffice && !caller.isManager && !caller.isMD && !isAssigned) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied: You do not have permission to close visitor tickets',
+      });
+    }
+
+    // Branch check for non-MD (allow if caller is the assigned person to meet)
+    if (!caller.isMD && !isAssigned && visitor.branch_name && caller.branch && visitor.branch_name !== caller.branch) {
       return res.status(403).json({ success: false, message: `Access denied: You can only close tickets from your branch (${caller.branch})` });
     }
 
