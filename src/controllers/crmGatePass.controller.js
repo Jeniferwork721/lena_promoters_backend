@@ -103,8 +103,38 @@ async function getActiveDelegations(staffId) {
 /**
  * Normalizes gate pass row to guarantee both camelCase and snake_case properties
  */
+function parseExpectedReturnMs(dateStr, expectedReturnStr) {
+  const ymd = formatDateToYmd(dateStr);
+  if (!ymd || !expectedReturnStr) return null;
+  const raw = String(expectedReturnStr).trim();
+  const match = raw.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?$/i);
+  if (!match) return null;
+  let hh = parseInt(match[1], 10);
+  const mm = parseInt(match[2], 10);
+  const ampm = match[3] ? match[3].toUpperCase() : '';
+  if (ampm === 'PM' && hh < 12) hh += 12;
+  if (ampm === 'AM' && hh === 12) hh = 0;
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  const hhStr = String(hh).padStart(2, '0');
+  const mmStr = String(mm).padStart(2, '0');
+  const dt = new Date(`${ymd}T${hhStr}:${mmStr}:00+05:30`);
+  const ms = dt.getTime();
+  return Number.isNaN(ms) ? null : ms;
+}
+
 function formatGatePass(gp) {
   if (!gp) return null;
+  const dateYmd = formatDateToYmd(gp.date);
+  const st = gp.approval_status || 'PENDING';
+  let isOverdue = false;
+  let overdueMinutes = 0;
+  if (st === 'APPROVED' || st === 'OUT') {
+    const expMs = parseExpectedReturnMs(dateYmd, gp.expected_return);
+    if (expMs !== null && Date.now() > expMs) {
+      isOverdue = true;
+      overdueMinutes = Math.max(1, Math.floor((Date.now() - expMs) / 60000));
+    }
+  }
   return {
     ...gp,
     id: gp.id,
@@ -113,7 +143,7 @@ function formatGatePass(gp) {
     employeeCode: gp.employee_code,
     employeeName: gp.employee_name,
     department: gp.department,
-    date: formatDateToYmd(gp.date),
+    date: dateYmd,
     purpose: gp.purpose,
     purposeOther: gp.purpose_other || '',
     reason: gp.reason || '',
@@ -121,7 +151,10 @@ function formatGatePass(gp) {
     expectedReturn: gp.expected_return || '',
     actualReturnTime: gp.actual_return_time || null,
     employeeSignature: gp.employee_signature || '',
-    approvalStatus: gp.approval_status,
+    approvalStatus: st,
+    status: st,
+    isOverdue,
+    overdueMinutes,
     approvedById: gp.approved_by_id || null,
     approvedByName: gp.approved_by_name || null,
     approvedAt: gp.approved_at || null,
@@ -498,10 +531,16 @@ async function getGatePasses(req, res, next) {
       params
     );
 
+    const formatted = rows.map(formatGatePass);
+    const overdueCount = formatted.filter((r) => r.isOverdue).length;
+
     return res.status(200).json({
       success: true,
-      data: rows.map(formatGatePass),
-      summary: countsRows[0] || {},
+      data: formatted,
+      summary: {
+        ...(countsRows[0] || {}),
+        overdueCount,
+      },
       activeDelegations,
       isActingRepresentative: activeDelegations.length > 0,
       pagination: {
@@ -753,10 +792,72 @@ async function recordReturn(req, res, next) {
   }
 }
 
+/**
+ * 8. GET /gate-passes/overdue
+ * List overdue APPROVED / OUT gate passes past their expected return time (for HR / MD notifications)
+ */
+async function getOverdueGatePasses(req, res, next) {
+  try {
+    const callerId = req.staff?.id;
+    if (!callerId) {
+      return res.status(401).json({ success: false, message: 'Authentication required' });
+    }
+
+    const [staffRows] = await pool.query(
+      'SELECT id, role, permissions FROM staff_users WHERE id = ? LIMIT 1',
+      [callerId]
+    );
+    const callerStaff = staffRows[0] || {};
+    const perms = parsePermissions(callerStaff.permissions ?? req.staff?.permissions);
+    const roleUpper = (callerStaff.role || req.staff?.role || '').toUpperCase();
+
+    const activeDelegations = await getActiveDelegations(callerId);
+    let actingHR = false;
+    activeDelegations.forEach((d) => {
+      const dRole = (d.delegatorRole || '').toUpperCase();
+      const dPerms = d.delegatorPermissions || [];
+      if (['ADMIN', 'SUPER_ADMIN', 'MD', 'HR'].includes(dRole) || dPerms.includes('*') || dPerms.includes('leaves_manage') || dPerms.includes('gatepass_approve') || dPerms.includes('gatepass_manage')) {
+        actingHR = true;
+      }
+    });
+
+    const isHRorApprover =
+      ['ADMIN', 'SUPER_ADMIN', 'MD', 'HR', 'HUMAN_RESOURCE', 'HR_MANAGER'].includes(roleUpper) ||
+      perms.includes('*') ||
+      perms.includes('leaves_manage') ||
+      perms.includes('gatepass_approve') ||
+      perms.includes('gatepass_manage') ||
+      actingHR;
+
+    if (!isHRorApprover) {
+      return res.status(200).json({ success: true, count: 0, data: [] });
+    }
+
+    const [rows] = await pool.query(
+      `SELECT gp.*, s.phone_number as employeePhone, s.branch_location as branch
+       FROM gate_passes gp
+       LEFT JOIN staff_users s ON gp.employee_id = s.id
+       WHERE gp.approval_status IN ('APPROVED', 'OUT')
+       ORDER BY gp.date ASC, gp.id ASC`
+    );
+
+    const overdue = rows.map(formatGatePass).filter((p) => p.isOverdue);
+
+    return res.status(200).json({
+      success: true,
+      count: overdue.length,
+      data: overdue,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   applyGatePass,
   getMyGatePasses,
   getGatePasses,
+  getOverdueGatePasses,
   getGatePassById,
   approveGatePass,
   rejectGatePass,

@@ -130,6 +130,7 @@ router.patch('/leaves/:id/cancel', crmLeave.cancelLeave);
 // ==========================================================
 router.post('/gate-passes', crmGatePass.applyGatePass);
 router.get('/gate-passes/my', crmGatePass.getMyGatePasses);
+router.get('/gate-passes/overdue', crmGatePass.getOverdueGatePasses);
 router.get('/gate-passes', crmGatePass.getGatePasses);
 router.get('/gate-passes/:id', crmGatePass.getGatePassById);
 router.patch('/gate-passes/:id/approve', crmGatePass.approveGatePass);
