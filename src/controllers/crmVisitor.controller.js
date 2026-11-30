@@ -227,16 +227,26 @@ async function getCallerStaff(staffId) {
 
 function isAssignedVisitorStaff(visitor, caller) {
   if (!visitor || !caller) return false;
-  if (visitor.person_to_meet_id && Number(visitor.person_to_meet_id) === Number(caller.id)) {
+  if (visitor.person_to_meet_id != null && String(visitor.person_to_meet_id).trim() !== '') {
+    if (String(visitor.person_to_meet_id) === String(caller.id)) return true;
+    if (caller.employee_id && String(visitor.person_to_meet_id) === String(caller.employee_id)) return true;
+  }
+  if (visitor.registered_by_id != null && String(visitor.registered_by_id) === String(caller.id)) {
     return true;
   }
-  if (visitor.registered_by_id && Number(visitor.registered_by_id) === Number(caller.id)) {
-    return true;
-  }
-  const meetName = (visitor.person_to_meet || '').trim().toLowerCase();
+  const stripExtra = (s) =>
+    String(s || '')
+      .replace(/\s*\(.*?\)\s*/g, '')
+      .replace(/\s*-\s*.*$/, '')
+      .trim()
+      .toLowerCase();
+  const rawMeet = String(visitor.person_to_meet || '').trim().toLowerCase();
+  const cleanMeet = stripExtra(visitor.person_to_meet);
   const callerName = (caller.full_name || '').trim().toLowerCase();
-  if (meetName && callerName && (meetName === callerName || meetName.includes(callerName))) {
-    return true;
+  if (callerName) {
+    if (rawMeet === callerName || cleanMeet === callerName) return true;
+    if (callerName.length >= 3 && rawMeet.includes(callerName)) return true;
+    if (cleanMeet.length >= 3 && callerName.includes(cleanMeet)) return true;
   }
   return false;
 }
@@ -291,7 +301,7 @@ async function registerVisitor(req, res) {
     const phone = String(mobileNumber || mobile_number || '').trim().replace(/\D/g, '').slice(-10);
     const purpose = (purposeOfVisit || purpose_of_visit || 'Land Enquiry').trim();
     const toMeet = (personToMeet || person_to_meet || '').trim();
-    const toMeetId = personToMeetId || person_to_meet_id || null;
+    const rawToMeetId = personToMeetId || person_to_meet_id || null;
 
     if (!visitorName) {
       return res.status(400).json({ success: false, message: 'Visitor name is required' });
@@ -301,6 +311,30 @@ async function registerVisitor(req, res) {
     }
     if (!toMeet) {
       return res.status(400).json({ success: false, message: 'Person to meet is required' });
+    }
+
+    // Resolve numeric staff_users.id for person_to_meet_id
+    let toMeetId = null;
+    if (rawToMeetId) {
+      const [meetRows] = await pool.query(
+        'SELECT id FROM staff_users WHERE id = ? OR employee_id = ? LIMIT 1',
+        [rawToMeetId, String(rawToMeetId)]
+      );
+      if (meetRows.length > 0) {
+        toMeetId = meetRows[0].id;
+      } else if (/^\d+$/.test(String(rawToMeetId))) {
+        toMeetId = Number(rawToMeetId);
+      }
+    }
+    if (!toMeetId && toMeet) {
+      const cleanToMeet = toMeet.replace(/\s*\(.*?\)\s*/g, '').replace(/\s*-\s*.*$/, '').trim();
+      const [meetRows] = await pool.query(
+        'SELECT id FROM staff_users WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(full_name)) = LOWER(TRIM(?)) LIMIT 1',
+        [toMeet, cleanToMeet]
+      );
+      if (meetRows.length > 0) {
+        toMeetId = meetRows[0].id;
+      }
     }
 
     // Branch: auto-identified from logged-in Front Office user's branch; MD can optionally specify branch
@@ -418,6 +452,7 @@ async function getVisitors(req, res) {
       conclusion,
       follow_up_only,
       my_entries,
+      my_visitors,
       q,
       page = 1,
       limit = 50,
@@ -426,21 +461,29 @@ async function getVisitors(req, res) {
     const conditions = [];
     const params = [];
 
-    // 1. Staff Lonely isolation ("all staff need to saw their entries lonely"):
-    // Regular staff (not MD, not Manager, not Front Office) ALWAYS only see their own entries lonely.
-    // Front Office staff and Managers see branch/all records by default, but if my_entries=true, filter to their own.
+    // 1. Scope isolation:
+    // - my_entries=true: STRICTLY entries entered/registered by the logged-in user
+    // - my_visitors=true: Visitors assigned to meet the logged-in user (available for ALL staff including Front Office)
+    // - Regular staff without explicit filter: see visitors they registered or assigned to meet
     const isRegularStaff = !caller.isMD && !caller.isManager && !caller.isFrontOffice;
-    const filterMyEntriesOnly = isRegularStaff || my_entries === 'true' || my_entries === '1';
+    const filterMyEntries = my_entries === 'true' || my_entries === '1';
+    const filterMyVisitors = my_visitors === 'true' || my_visitors === '1';
 
-    if (filterMyEntriesOnly) {
-      conditions.push('(v.registered_by_id = ? OR v.person_to_meet_id = ? OR v.person_to_meet = ? OR v.person_to_meet LIKE ?)');
-      params.push(caller.id, caller.id, caller.full_name, `%${caller.full_name}%`);
+    if (filterMyEntries) {
+      conditions.push('v.registered_by_id = ?');
+      params.push(caller.id);
+    } else if (filterMyVisitors) {
+      conditions.push('(v.person_to_meet_id = ? OR v.person_to_meet_id = ? OR LOWER(TRIM(v.person_to_meet)) = LOWER(TRIM(?)) OR v.person_to_meet LIKE ?)');
+      params.push(caller.id, caller.employee_id || '', caller.full_name, `%${caller.full_name}%`);
+    } else if (isRegularStaff) {
+      conditions.push('(v.registered_by_id = ? OR v.person_to_meet_id = ? OR v.person_to_meet_id = ? OR LOWER(TRIM(v.person_to_meet)) = LOWER(TRIM(?)) OR v.person_to_meet LIKE ?)');
+      params.push(caller.id, caller.id, caller.employee_id || '', caller.full_name, `%${caller.full_name}%`);
     }
 
     // 2. Branch scoping:
-    // Users with canViewAllBranches (MD, GM, IT Head) can view all or filter by specific branch.
-    // Branch managers and front office default to their branch.
-    if (caller.canViewAllBranches || isRegularStaff) {
+    // Users with canViewAllBranches, or personal views (My Visitors / My Entries / regular staff), are not locked out across branches.
+    // Branch managers and front office default to their branch for All Entries.
+    if (caller.canViewAllBranches || isRegularStaff || filterMyVisitors || filterMyEntries) {
       if (branch && branch !== 'ALL') {
         conditions.push('v.branch_name = ?');
         params.push(branch.trim());
@@ -852,8 +895,10 @@ async function updateVisitorRefreshment(req, res) {
 
     const visitor = existing[0];
 
+    const isAssigned = isAssignedVisitorStaff(visitor, caller);
+
     // Branch check for non-MD
-    if (!caller.isMD && visitor.branch_name && caller.branch && visitor.branch_name !== caller.branch) {
+    if (!caller.isMD && !isAssigned && visitor.branch_name && caller.branch && visitor.branch_name !== caller.branch) {
       return res.status(403).json({
         success: false,
         message: `Access denied: You can only update visitors for your branch (${caller.branch})`,
@@ -931,8 +976,10 @@ async function updateVisitorExit(req, res) {
 
     const visitor = existing[0];
 
+    const isAssigned = isAssignedVisitorStaff(visitor, caller);
+
     // Branch check for non-MD
-    if (!caller.isMD && visitor.branch_name && caller.branch && visitor.branch_name !== caller.branch) {
+    if (!caller.isMD && !isAssigned && visitor.branch_name && caller.branch && visitor.branch_name !== caller.branch) {
       return res.status(403).json({
         success: false,
         message: `Access denied: You can only update visitors for your branch (${caller.branch})`,
@@ -1000,22 +1047,30 @@ async function getVisitorSummaryReport(req, res) {
       date_from,
       date_to,
       my_entries,
+      my_visitors,
     } = req.query;
 
     const conditions = [];
     const params = [];
 
-    // Lonely staff isolation for reports
+    // Scope isolation for reports
     const isRegularStaff = !caller.isMD && !caller.isManager && !caller.isFrontOffice;
-    const filterMyEntriesOnly = isRegularStaff || my_entries === 'true' || my_entries === '1';
+    const filterMyEntries = my_entries === 'true' || my_entries === '1';
+    const filterMyVisitors = my_visitors === 'true' || my_visitors === '1';
 
-    if (filterMyEntriesOnly) {
-      conditions.push('(registered_by_id = ? OR person_to_meet_id = ? OR person_to_meet = ? OR person_to_meet LIKE ?)');
-      params.push(caller.id, caller.id, caller.full_name, `%${caller.full_name}%`);
+    if (filterMyEntries) {
+      conditions.push('registered_by_id = ?');
+      params.push(caller.id);
+    } else if (filterMyVisitors) {
+      conditions.push('(person_to_meet_id = ? OR person_to_meet_id = ? OR LOWER(TRIM(person_to_meet)) = LOWER(TRIM(?)) OR person_to_meet LIKE ?)');
+      params.push(caller.id, caller.employee_id || '', caller.full_name, `%${caller.full_name}%`);
+    } else if (isRegularStaff) {
+      conditions.push('(registered_by_id = ? OR person_to_meet_id = ? OR person_to_meet_id = ? OR LOWER(TRIM(person_to_meet)) = LOWER(TRIM(?)) OR person_to_meet LIKE ?)');
+      params.push(caller.id, caller.id, caller.employee_id || '', caller.full_name, `%${caller.full_name}%`);
     }
 
     // Branch scoping
-    if (caller.canViewAllBranches) {
+    if (caller.canViewAllBranches || isRegularStaff || filterMyVisitors || filterMyEntries) {
       if (branch && branch !== 'ALL') {
         conditions.push('branch_name = ?');
         params.push(branch.trim());
