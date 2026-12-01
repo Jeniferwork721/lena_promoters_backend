@@ -47,25 +47,6 @@ async function ensureCandidatesTable() {
   } catch (err) {
     console.warn('ensureCandidatesTable call_status check warning:', err.message);
   }
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS \`hr_candidate_logs\` (
-      \`id\` INT AUTO_INCREMENT PRIMARY KEY,
-      \`candidate_id\` INT NOT NULL,
-      \`action_type\` VARCHAR(40) NOT NULL DEFAULT 'ENTRY',
-      \`call_status\` VARCHAR(80) NULL,
-      \`candidate_status\` VARCHAR(80) NULL,
-      \`walkin_date\` DATE NULL,
-      \`walkin_time\` VARCHAR(30) NULL,
-      \`follow_up_date\` DATE NULL,
-      \`follow_up_time\` VARCHAR(30) NULL,
-      \`remarks\` TEXT NULL,
-      \`logged_by_id\` INT NULL,
-      \`logged_by_name\` VARCHAR(150) NULL,
-      \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX \`idx_hrcl_cand\` (\`candidate_id\`),
-      INDEX \`idx_hrcl_created\` (\`created_at\`)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-  `);
   tableEnsured = true;
 }
 
@@ -233,27 +214,6 @@ async function createCandidate(req, res, next) {
     const candidateCode = `CAND-${ym}-${String(newId).padStart(3, '0')}`;
     await pool.query('UPDATE hr_candidates SET candidate_code = ? WHERE id = ?', [candidateCode, newId]);
 
-    // Record initial journey log
-    await pool.query(
-      `INSERT INTO hr_candidate_logs (
-        candidate_id, action_type, call_status, candidate_status,
-        walkin_date, walkin_time, follow_up_date, follow_up_time,
-        remarks, logged_by_id, logged_by_name
-      ) VALUES (?, 'ENTRY', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        newId,
-        (callStatus || 'Connected').trim(),
-        (candidateStatus || 'Scheduled for Walk-in').trim(),
-        formatDateYmd(walkinDate),
-        (walkinTime || '').trim() || null,
-        formatDateYmd(followUpDate),
-        (followUpTime || '').trim() || null,
-        (remarks || '').trim() || null,
-        callerId,
-        enteredByName,
-      ]
-    );
-
     // If created from phone call log(s), mark them as logged in staff_call_logs without touching work_reports
     const logIds = [
       ...(callLogId ? [callLogId] : []),
@@ -294,19 +254,13 @@ async function getCandidates(req, res, next) {
       return res.status(403).json({ success: false, message: 'Access denied.' });
     }
 
-    const { status, department, walkinBranch, gender, q, date, month, phone } = req.query;
+    const { status, department, walkinBranch, gender, q, date, month } = req.query;
     const page = Math.max(1, parseInt(req.query.page || '1', 10));
     const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || '100', 10)));
     const offset = (page - 1) * limit;
 
     const where = ['1=1'];
     const params = [];
-
-    if (phone && String(phone).replace(/\D/g, '').length >= 10) {
-      const clean10 = String(phone).replace(/\D/g, '').slice(-10);
-      where.push('(RIGHT(mobile_number, 10) = ? OR RIGHT(alt_number, 10) = ?)');
-      params.push(clean10, clean10);
-    }
 
     if (status && status !== 'ALL') {
       where.push('candidate_status = ?');
@@ -427,41 +381,10 @@ async function updateCandidate(req, res, next) {
     );
 
     const [updated] = await pool.query('SELECT * FROM hr_candidates WHERE id = ?', [id]);
-    const u = updated[0];
-
-    // Log update into hr_candidate_logs
-    try {
-      const [staffRows] = await pool.query('SELECT full_name FROM staff_users WHERE id = ? LIMIT 1', [req.staff?.id]);
-      const actorName = staffRows[0]?.full_name || req.staff?.fullName || req.staff?.name || 'HR';
-      const actionType = (b.actionType || 'UPDATE').toUpperCase();
-      await pool.query(
-        `INSERT INTO hr_candidate_logs (
-          candidate_id, action_type, call_status, candidate_status,
-          walkin_date, walkin_time, follow_up_date, follow_up_time,
-          remarks, logged_by_id, logged_by_name
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          id,
-          actionType,
-          u.call_status || 'Connected',
-          u.candidate_status,
-          u.walkin_date,
-          u.walkin_time,
-          u.follow_up_date,
-          u.follow_up_time,
-          b.actionNotes !== undefined ? (String(b.actionNotes).trim() || null) : u.remarks,
-          req.staff?.id || null,
-          actorName,
-        ]
-      );
-    } catch (logErr) {
-      console.warn('hr_candidate_logs insert warning:', logErr.message);
-    }
-
     return res.status(200).json({
       success: true,
       message: 'Candidate updated successfully.',
-      data: formatCandidate(u),
+      data: formatCandidate(updated[0]),
     });
   } catch (err) {
     next(err);
@@ -488,71 +411,9 @@ async function deleteCandidate(req, res, next) {
   }
 }
 
-/**
- * 5. GET /hr-candidates/:id/history
- * Returns candidate details and full chronological timeline from entry to joining/rejection.
- */
-async function getCandidateHistory(req, res, next) {
-  try {
-    await ensureCandidatesTable();
-    if (!isHRAuthorized(req.staff)) {
-      return res.status(403).json({ success: false, message: 'Access denied.' });
-    }
-    const id = req.params.id;
-    const [candRows] = await pool.query('SELECT * FROM hr_candidates WHERE id = ? LIMIT 1', [id]);
-    if (candRows.length === 0) {
-      return res.status(404).json({ success: false, message: 'Candidate record not found.' });
-    }
-    const cand = candRows[0];
-    const [logs] = await pool.query(
-      'SELECT * FROM hr_candidate_logs WHERE candidate_id = ? ORDER BY id ASC',
-      [id]
-    );
-
-    const history = logs.length > 0
-      ? logs.map((l) => ({
-          id: l.id,
-          actionType: l.action_type,
-          callStatus: l.call_status || 'Connected',
-          candidateStatus: l.candidate_status || '',
-          walkinDate: formatDateYmd(l.walkin_date),
-          walkinTime: l.walkin_time || '',
-          followUpDate: formatDateYmd(l.follow_up_date),
-          followUpTime: l.follow_up_time || '',
-          remarks: l.remarks || '',
-          loggedByName: l.logged_by_name || 'HR',
-          createdAt: l.created_at,
-        }))
-      : [
-          {
-            id: 0,
-            actionType: 'ENTRY',
-            callStatus: cand.call_status || 'Connected',
-            candidateStatus: cand.candidate_status || '',
-            walkinDate: formatDateYmd(cand.walkin_date),
-            walkinTime: cand.walkin_time || '',
-            followUpDate: formatDateYmd(cand.follow_up_date),
-            followUpTime: cand.follow_up_time || '',
-            remarks: cand.remarks || '',
-            loggedByName: cand.entered_by_name || 'HR',
-            createdAt: cand.created_at,
-          },
-        ];
-
-    return res.status(200).json({
-      success: true,
-      candidate: formatCandidate(cand),
-      history,
-    });
-  } catch (err) {
-    next(err);
-  }
-}
-
 module.exports = {
   createCandidate,
   getCandidates,
   updateCandidate,
   deleteCandidate,
-  getCandidateHistory,
 };
