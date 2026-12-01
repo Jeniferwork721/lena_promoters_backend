@@ -1395,6 +1395,44 @@ async function initializeDatabase() {
       console.log('ℹ️ Could not verify/add in_time and out_time columns to visitors table');
     }
 
+    // 23. HR Candidate Entries Table (Completely separate from staff work_reports / call entries)
+    await connection.query(`
+      CREATE TABLE IF NOT EXISTS \`hr_candidates\` (
+        \`id\` INT AUTO_INCREMENT PRIMARY KEY,
+        \`candidate_code\` VARCHAR(40) NULL,
+        \`name\` VARCHAR(150) NOT NULL,
+        \`mobile_number\` VARCHAR(20) NOT NULL,
+        \`alt_number\` VARCHAR(20) NULL,
+        \`email\` VARCHAR(150) NULL,
+        \`location\` VARCHAR(150) NULL,
+        \`gender\` VARCHAR(30) NULL,
+        \`walkin_branch\` VARCHAR(120) NULL,
+        \`qualification\` VARCHAR(150) NULL,
+        \`work_experience\` VARCHAR(150) NULL,
+        \`department\` VARCHAR(120) NULL,
+        \`resume_url\` TEXT NULL,
+        \`resume_name\` VARCHAR(255) NULL,
+        \`candidate_status\` VARCHAR(80) NOT NULL DEFAULT 'Scheduled for Walk-in',
+        \`walkin_date\` DATE NULL,
+        \`walkin_time\` VARCHAR(30) NULL,
+        \`follow_up_date\` DATE NULL,
+        \`follow_up_time\` VARCHAR(30) NULL,
+        \`remarks\` TEXT NULL,
+        \`source\` VARCHAR(80) NOT NULL DEFAULT 'Phone Call Log',
+        \`call_log_id\` INT NULL,
+        \`entered_by_id\` INT NOT NULL,
+        \`entered_by_name\` VARCHAR(150) NULL,
+        \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX \`idx_hrc_mobile\` (\`mobile_number\`),
+        INDEX \`idx_hrc_status\` (\`candidate_status\`),
+        INDEX \`idx_hrc_branch\` (\`walkin_branch\`),
+        INDEX \`idx_hrc_dept\` (\`department\`),
+        INDEX \`idx_hrc_created\` (\`created_at\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+    console.log('🧑‍💼 Verified hr_candidates table in DB');
+
   } catch (err) {
     const errorDetail = err.code || err.message || 'ECONNREFUSED';
     console.error(`⚠️ Database Initialization Notice: ${errorDetail}`);

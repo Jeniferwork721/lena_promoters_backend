@@ -16,6 +16,7 @@ const crmLeave = require('../controllers/crmLeave.controller');
 const crmGatePass = require('../controllers/crmGatePass.controller');
 const crmVisitor = require('../controllers/crmVisitor.controller');
 const crmFollowup = require('../controllers/crmFollowup.controller');
+const crmCandidate = require('../controllers/crmCandidate.controller');
 const authController = require('../controllers/auth.controller');
 
 // All CRM endpoints require staff token authentication
@@ -157,5 +158,13 @@ router.get('/followups', crmFollowup.getFollowups);
 router.patch('/followups/:id/complete', crmFollowup.completeFollowup);
 router.patch('/followups/:id/reschedule', crmFollowup.rescheduleFollowup);
 router.patch('/followups/:id/cancel', crmFollowup.cancelFollowup);
+
+// ==========================================================
+// 17. HR CANDIDATE ENTRIES (Separate from staff work_reports)
+// ==========================================================
+router.post('/hr-candidates', crmCandidate.createCandidate);
+router.get('/hr-candidates', crmCandidate.getCandidates);
+router.patch('/hr-candidates/:id', crmCandidate.updateCandidate);
+router.delete('/hr-candidates/:id', crmCandidate.deleteCandidate);
 
 module.exports = router;

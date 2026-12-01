@@ -7,14 +7,15 @@ const uploadBaseDir = path.join(__dirname, '..', '..', 'uploads');
 const receiptDir = path.join(uploadBaseDir, 'receipts');
 const propertyDir = path.join(uploadBaseDir, 'properties');
 const postDir = path.join(uploadBaseDir, 'posts');
+const resumeDir = path.join(uploadBaseDir, 'resumes');
 
-[uploadBaseDir, receiptDir, propertyDir, postDir].forEach(dir => {
+[uploadBaseDir, receiptDir, propertyDir, postDir, resumeDir].forEach(dir => {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
 });
 
-const ALLOWED_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.pdf', '.gif', '.heic', '.heif'];
+const ALLOWED_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.pdf', '.doc', '.docx', '.gif', '.heic', '.heif'];
 const ALLOWED_MIMES = [
   'image/jpeg',
   'image/png',
@@ -25,12 +26,16 @@ const ALLOWED_MIMES = [
   'image/heif',
   'image/gif',
   'application/pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
 ];
 
 // Configure disk storage
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    if (file.fieldname === 'receipt' || req.path.includes('/receipt')) {
+    if (file.fieldname === 'resume' || req.path.includes('/resume')) {
+      cb(null, resumeDir);
+    } else if (file.fieldname === 'receipt' || req.path.includes('/receipt')) {
       cb(null, receiptDir);
     } else if (file.fieldname === 'post' || file.fieldname === 'daily_post' || req.path.includes('/post') || (req.baseUrl && req.baseUrl.includes('daily-posts')) || (req.originalUrl && req.originalUrl.includes('daily-posts'))) {
       cb(null, postDir);

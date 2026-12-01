@@ -70,7 +70,41 @@ async function uploadPropertyMedia(req, res, next) {
   }
 }
 
+/**
+ * 3. Upload Candidate Resume (PDF, DOC, DOCX, or Image)
+ */
+async function uploadResume(req, res, next) {
+  try {
+    const file = req.file || (req.files && req.files[0]);
+    if (!file) {
+      return res.status(400).json({
+        success: false,
+        message: 'No resume file uploaded. Please select a PDF, Word document, or image.',
+      });
+    }
+
+    const baseUrl = process.env.BASE_URL || `${req.protocol}://${req.get('host')}`;
+    const fileUrl = `${baseUrl}/uploads/resumes/${file.filename}`;
+
+    return res.status(201).json({
+      success: true,
+      message: 'Resume uploaded successfully',
+      file: {
+        filename: file.filename,
+        originalName: file.originalname,
+        size: file.size,
+        mimeType: file.mimetype,
+        url: fileUrl,
+      },
+      url: fileUrl,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   uploadReceipt,
   uploadPropertyMedia,
+  uploadResume,
 };

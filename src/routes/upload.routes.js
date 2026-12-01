@@ -11,4 +11,7 @@ router.post('/profile-photo', upload.any(), uploadController.uploadReceipt);
 // Upload property image, site photo, or layout plan (PDF/image) (requires staff authentication)
 router.post('/property-media', verifyStaffToken, upload.any(), uploadController.uploadPropertyMedia);
 
+// Upload HR candidate resume (PDF/DOC/DOCX/image) (requires staff authentication)
+router.post('/resume', verifyStaffToken, upload.any(), uploadController.uploadResume);
+
 module.exports = router;
