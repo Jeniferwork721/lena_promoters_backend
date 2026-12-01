@@ -19,6 +19,7 @@ async function ensureCandidatesTable() {
       \`department\` VARCHAR(120) NULL,
       \`resume_url\` TEXT NULL,
       \`resume_name\` VARCHAR(255) NULL,
+      \`call_status\` VARCHAR(80) NOT NULL DEFAULT 'Connected',
       \`candidate_status\` VARCHAR(80) NOT NULL DEFAULT 'Scheduled for Walk-in',
       \`walkin_date\` DATE NULL,
       \`walkin_time\` VARCHAR(30) NULL,
@@ -38,6 +39,14 @@ async function ensureCandidatesTable() {
       INDEX \`idx_hrc_created\` (\`created_at\`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
   `);
+  try {
+    const [cols] = await pool.query("SHOW COLUMNS FROM hr_candidates LIKE 'call_status'");
+    if (cols.length === 0) {
+      await pool.query("ALTER TABLE hr_candidates ADD COLUMN call_status VARCHAR(80) NOT NULL DEFAULT 'Connected' AFTER resume_name");
+    }
+  } catch (err) {
+    console.warn('ensureCandidatesTable call_status check warning:', err.message);
+  }
   tableEnsured = true;
 }
 
@@ -93,6 +102,7 @@ function formatCandidate(c) {
     department: c.department || '',
     resumeUrl: c.resume_url || '',
     resumeName: c.resume_name || '',
+    callStatus: c.call_status || 'Connected',
     candidateStatus: c.candidate_status || 'Scheduled for Walk-in',
     walkinDate: formatDateYmd(c.walkin_date),
     walkinTime: c.walkin_time || '',
@@ -136,6 +146,7 @@ async function createCandidate(req, res, next) {
       department,
       resumeUrl,
       resumeName,
+      callStatus,
       candidateStatus,
       walkinDate,
       walkinTime,
@@ -168,10 +179,10 @@ async function createCandidate(req, res, next) {
       `INSERT INTO hr_candidates (
         name, mobile_number, alt_number, email, location, gender,
         walkin_branch, qualification, work_experience, department,
-        resume_url, resume_name, candidate_status,
+        resume_url, resume_name, call_status, candidate_status,
         walkin_date, walkin_time, follow_up_date, follow_up_time,
         remarks, source, call_log_id, entered_by_id, entered_by_name
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         cleanName,
         cleanPhone,
@@ -185,6 +196,7 @@ async function createCandidate(req, res, next) {
         (department || '').trim() || null,
         (resumeUrl || '').trim() || null,
         (resumeName || '').trim() || null,
+        (callStatus || 'Connected').trim(),
         (candidateStatus || 'Scheduled for Walk-in').trim(),
         formatDateYmd(walkinDate),
         (walkinTime || '').trim() || null,
@@ -336,6 +348,7 @@ async function updateCandidate(req, res, next) {
         department = ?,
         resume_url = ?,
         resume_name = ?,
+        call_status = ?,
         candidate_status = ?,
         walkin_date = ?,
         walkin_time = ?,
@@ -356,6 +369,7 @@ async function updateCandidate(req, res, next) {
         b.department !== undefined ? (String(b.department).trim() || null) : cur.department,
         b.resumeUrl !== undefined ? (String(b.resumeUrl).trim() || null) : cur.resume_url,
         b.resumeName !== undefined ? (String(b.resumeName).trim() || null) : cur.resume_name,
+        b.callStatus !== undefined ? String(b.callStatus).trim() : (cur.call_status || 'Connected'),
         b.candidateStatus !== undefined ? String(b.candidateStatus).trim() : cur.candidate_status,
         b.walkinDate !== undefined ? formatDateYmd(b.walkinDate) : cur.walkin_date,
         b.walkinTime !== undefined ? (String(b.walkinTime).trim() || null) : cur.walkin_time,
