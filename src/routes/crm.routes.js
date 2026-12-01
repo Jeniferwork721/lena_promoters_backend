@@ -170,6 +170,7 @@ router.patch('/followups/:id/cancel', crmFollowup.cancelFollowup);
 // ==========================================================
 router.post('/hr-candidates', crmCandidate.createCandidate);
 router.get('/hr-candidates', crmCandidate.getCandidates);
+router.get('/hr-candidates/:id/history', crmCandidate.getCandidateHistory);
 router.patch('/hr-candidates/:id', crmCandidate.updateCandidate);
 router.delete('/hr-candidates/:id', crmCandidate.deleteCandidate);
 
