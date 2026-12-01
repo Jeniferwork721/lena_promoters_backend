@@ -19,8 +19,23 @@ function parseJsonSafe(val, fallback = []) {
  * Filters: teamId, leadId, unassigned=true, q (name or phone).
  * Pagination: page (default 1), limit (default 50, max 200).
  */
+let relieveColumnsEnsured = false;
+async function ensureRelieveColumns() {
+  if (relieveColumnsEnsured) return;
+  try {
+    const [cols] = await pool.query("SHOW COLUMNS FROM staff_users LIKE 'relieving_date'");
+    if (cols.length === 0) {
+      await pool.query('ALTER TABLE staff_users ADD COLUMN relieving_date DATE NULL, ADD COLUMN relieving_reason VARCHAR(255) NULL');
+    }
+    relieveColumnsEnsured = true;
+  } catch (err) {
+    console.warn('ensureRelieveColumns warning:', err.message);
+  }
+}
+
 async function getEmployees(req, res, next) {
   try {
+    await ensureRelieveColumns();
     const perms = Array.isArray(req.staff?.permissions)
       ? req.staff.permissions
       : (typeof req.staff?.permissions === 'string' ? JSON.parse(req.staff.permissions || '[]') : []);
@@ -38,9 +53,17 @@ async function getEmployees(req, res, next) {
     const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || '50', 10)));
     const offset = (page - 1) * limit;
 
-    const { teamId, leadId, unassigned, q } = req.query;
+    const { teamId, leadId, unassigned, q, includeInactive, status } = req.query;
 
-    let whereConditions = ['s.is_active = 1'];
+    let whereConditions = [];
+    const statusUpper = String(status || '').toUpperCase();
+    if (statusUpper === 'INACTIVE') {
+      whereConditions.push('s.is_active = 0');
+    } else if (includeInactive === 'true' || includeInactive === true || statusUpper === 'ALL') {
+      // Return both active and inactive/relieved employees
+    } else {
+      whereConditions.push('s.is_active = 1');
+    }
     let params = [];
 
     // Role-based scoping
@@ -127,6 +150,9 @@ async function getEmployees(req, res, next) {
           s.acting_delegate_id as actingDelegateId,
           s.acting_delegate_name as actingDelegateName,
           s.acting_delegate_until as actingDelegateUntil,
+          s.is_active as isActive,
+          s.relieving_date as relievingDate,
+          s.relieving_reason as relievingReason,
           s.created_at as createdAt
         FROM staff_users s
         LEFT JOIN teams t ON s.team_id = t.id
@@ -169,6 +195,9 @@ async function getEmployees(req, res, next) {
           s.acting_delegate_id as actingDelegateId,
           s.acting_delegate_name as actingDelegateName,
           s.acting_delegate_until as actingDelegateUntil,
+          s.is_active as isActive,
+          s.relieving_date as relievingDate,
+          s.relieving_reason as relievingReason,
           s.created_at as createdAt
         FROM staff_users s
         LEFT JOIN teams t ON s.team_id = t.id
@@ -215,6 +244,9 @@ async function getEmployees(req, res, next) {
       actingDelegateId: r.actingDelegateId || null,
       actingDelegateName: r.actingDelegateName || null,
       actingDelegateUntil: r.actingDelegateUntil || null,
+      isActive: r.isActive === undefined ? true : Boolean(Number(r.isActive)),
+      relievingDate: r.relievingDate ? String(r.relievingDate).slice(0, 10) : null,
+      relievingReason: r.relievingReason || null,
       createdAt: r.createdAt,
     }));
 
@@ -502,6 +534,9 @@ async function getEmployeeById(req, res, next) {
           s.acting_delegate_id as actingDelegateId,
           s.acting_delegate_name as actingDelegateName,
           s.acting_delegate_until as actingDelegateUntil,
+          s.is_active as isActive,
+          s.relieving_date as relievingDate,
+          s.relieving_reason as relievingReason,
           s.created_at as createdAt
         FROM staff_users s
         LEFT JOIN teams t ON s.team_id = t.id
@@ -533,6 +568,9 @@ async function getEmployeeById(req, res, next) {
           s.acting_delegate_id as actingDelegateId,
           s.acting_delegate_name as actingDelegateName,
           s.acting_delegate_until as actingDelegateUntil,
+          s.is_active as isActive,
+          s.relieving_date as relievingDate,
+          s.relieving_reason as relievingReason,
           s.created_at as createdAt
         FROM staff_users s
         LEFT JOIN teams t ON s.team_id = t.id
@@ -1081,6 +1119,89 @@ async function deleteEmployee(req, res, next) {
   }
 }
 
+/**
+ * PATCH /employees/:id/relieve (MD/HR only)
+ * Marks an employee as inactive (is_active = 0) after relieving, preserving historical data,
+ * clears team leadership/membership, and revokes active refresh tokens so they cannot log in.
+ */
+async function relieveEmployee(req, res, next) {
+  const connection = await pool.getConnection();
+  try {
+    await ensureRelieveColumns();
+    const employeeId = req.params.id;
+    const [empRows] = await connection.query('SELECT * FROM staff_users WHERE id = ? LIMIT 1', [employeeId]);
+    if (empRows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Employee not found.' });
+    }
+    const staff = empRows[0];
+
+    if (['ADMIN', 'SUPER_ADMIN'].includes((staff.role || '').toUpperCase()) || staff.employee_id === 'LP-COMPANY') {
+      return res.status(403).json({ success: false, message: 'Main Admin account cannot be relieved.' });
+    }
+
+    const relievingDate = req.body.relievingDate
+      ? String(req.body.relievingDate).slice(0, 10)
+      : new Date().toISOString().slice(0, 10);
+    const relievingReason = req.body.relievingReason ? String(req.body.relievingReason).trim().slice(0, 255) : 'Relieved';
+
+    await connection.beginTransaction();
+    await connection.query(
+      'UPDATE staff_users SET is_active = 0, team_id = NULL, relieving_date = ?, relieving_reason = ? WHERE id = ?',
+      [relievingDate, relievingReason, employeeId]
+    );
+    // If they led any teams, unassign lead_id (preserving the team itself)
+    await connection.query('UPDATE teams SET lead_id = NULL WHERE lead_id = ?', [employeeId]);
+    // Revoke all refresh tokens immediately
+    await connection.query('DELETE FROM refresh_tokens WHERE user_type = "STAFF" AND user_id = ?', [employeeId]);
+    await connection.commit();
+
+    return res.status(200).json({
+      success: true,
+      message: `${staff.full_name} (${staff.employee_id}) has been marked inactive (relieved) effective ${relievingDate}.`,
+      data: {
+        id: String(employeeId),
+        isActive: false,
+        relievingDate,
+        relievingReason,
+      },
+    });
+  } catch (err) {
+    try { await connection.rollback(); } catch (_) {}
+    next(err);
+  } finally {
+    connection.release();
+  }
+}
+
+/**
+ * PATCH /employees/:id/reactivate (MD/HR only)
+ * Restores an inactive/relieved employee back to active (is_active = 1).
+ */
+async function reactivateEmployee(req, res, next) {
+  try {
+    await ensureRelieveColumns();
+    const employeeId = req.params.id;
+    const [empRows] = await pool.query('SELECT * FROM staff_users WHERE id = ? LIMIT 1', [employeeId]);
+    if (empRows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Employee not found.' });
+    }
+    const staff = empRows[0];
+
+    await pool.query(
+      'UPDATE staff_users SET is_active = 1, relieving_date = NULL, relieving_reason = NULL WHERE id = ?',
+      [employeeId]
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: `${staff.full_name} (${staff.employee_id}) has been reactivated.`,
+      data: { id: String(employeeId), isActive: true },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getEmployees,
   createEmployee,
@@ -1088,4 +1209,6 @@ module.exports = {
   updateEmployeeAssignment,
   updateEmployee,
   deleteEmployee,
+  relieveEmployee,
+  reactivateEmployee,
 };

@@ -367,9 +367,9 @@ async function getTeams(req, res, next) {
         s.full_name as leadName,
         s.phone_number as leadPhone,
         s.email as leadEmail,
-        (SELECT COUNT(*) FROM staff_users m WHERE m.team_id = t.id) as memberCount
+        (SELECT COUNT(*) FROM staff_users m WHERE m.team_id = t.id AND m.is_active = 1 AND m.id != COALESCE(t.lead_id, 0)) as memberCount
       FROM teams t
-      LEFT JOIN staff_users s ON t.lead_id = s.id
+      LEFT JOIN staff_users s ON t.lead_id = s.id AND s.is_active = 1
       ORDER BY t.name ASC
     `);
 
@@ -392,10 +392,201 @@ async function getTeams(req, res, next) {
   }
 }
 
+/**
+ * 16. POST /teams (MD only)
+ * Create a standalone team with an optional Team Lead.
+ */
+async function createTeam(req, res, next) {
+  try {
+    const cleanName = (req.body.name || req.body.teamName || '').trim();
+    const leadId = req.body.leadId ? Number(req.body.leadId) : null;
+
+    if (!cleanName) {
+      return res.status(400).json({ success: false, message: 'Team name is required.' });
+    }
+
+    const [dup] = await pool.query('SELECT id FROM teams WHERE LOWER(name) = LOWER(?) LIMIT 1', [cleanName]);
+    if (dup.length > 0) {
+      return res.status(409).json({ success: false, message: 'A team with this name already exists.' });
+    }
+
+    let leadRow = null;
+    if (leadId) {
+      const [leadRows] = await pool.query('SELECT id, full_name, phone_number, email FROM staff_users WHERE id = ? AND is_active = 1 LIMIT 1', [leadId]);
+      if (leadRows.length === 0) {
+        return res.status(404).json({ success: false, message: 'Selected Team Lead not found or inactive.' });
+      }
+      leadRow = leadRows[0];
+    }
+
+    const [result] = await pool.query('INSERT INTO teams (name, lead_id) VALUES (?, ?)', [cleanName, leadId]);
+    const newTeamId = result.insertId;
+
+    if (leadId) {
+      await pool.query('UPDATE staff_users SET team_id = ? WHERE id = ?', [newTeamId, leadId]);
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: `Team "${cleanName}" created successfully.`,
+      data: {
+        id: String(newTeamId),
+        name: cleanName,
+        leadId: leadId ? String(leadId) : null,
+        leadName: leadRow?.full_name || '',
+        leadPhone: leadRow?.phone_number || '',
+        leadEmail: leadRow?.email || '',
+        memberCount: 0,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * 17. PUT / PATCH /teams/:id (MD only)
+ * Rename team and/or change Team Lead.
+ */
+async function updateTeam(req, res, next) {
+  const connection = await pool.getConnection();
+  try {
+    const teamId = req.params.id;
+    const [teamRows] = await connection.query('SELECT * FROM teams WHERE id = ? LIMIT 1', [teamId]);
+    if (teamRows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Team not found.' });
+    }
+    const existing = teamRows[0];
+
+    const newName = req.body.name !== undefined || req.body.teamName !== undefined
+      ? (req.body.name || req.body.teamName || '').trim()
+      : existing.name;
+
+    if (!newName) {
+      return res.status(400).json({ success: false, message: 'Team name cannot be empty.' });
+    }
+
+    if (newName.toLowerCase() !== (existing.name || '').toLowerCase()) {
+      const [dup] = await connection.query('SELECT id FROM teams WHERE LOWER(name) = LOWER(?) AND id != ? LIMIT 1', [newName, teamId]);
+      if (dup.length > 0) {
+        return res.status(409).json({ success: false, message: 'Another team with this name already exists.' });
+      }
+    }
+
+    let nextLeadId = existing.lead_id;
+    const hasLeadField = Object.prototype.hasOwnProperty.call(req.body, 'leadId');
+    if (hasLeadField) {
+      nextLeadId = req.body.leadId ? Number(req.body.leadId) : null;
+      if (nextLeadId) {
+        const [leadRows] = await connection.query('SELECT id FROM staff_users WHERE id = ? AND is_active = 1 LIMIT 1', [nextLeadId]);
+        if (leadRows.length === 0) {
+          return res.status(404).json({ success: false, message: 'Selected Team Lead not found or inactive.' });
+        }
+      }
+    }
+
+    await connection.beginTransaction();
+    await connection.query('UPDATE teams SET name = ?, lead_id = ? WHERE id = ?', [newName, nextLeadId, teamId]);
+
+    if (hasLeadField && String(nextLeadId || '') !== String(existing.lead_id || '')) {
+      // If old lead is no longer leading this team, clear their team_id if it pointed here
+      if (existing.lead_id) {
+        await connection.query('UPDATE staff_users SET team_id = NULL WHERE id = ? AND team_id = ?', [existing.lead_id, teamId]);
+      }
+      // Link new lead to this team
+      if (nextLeadId) {
+        await connection.query('UPDATE staff_users SET team_id = ? WHERE id = ?', [teamId, nextLeadId]);
+      }
+    }
+    await connection.commit();
+
+    const [updatedRows] = await connection.query(`
+      SELECT
+        t.id,
+        t.name,
+        t.lead_id as leadId,
+        s.full_name as leadName,
+        s.phone_number as leadPhone,
+        s.email as leadEmail,
+        (SELECT COUNT(*) FROM staff_users m WHERE m.team_id = t.id AND m.is_active = 1 AND m.id != COALESCE(t.lead_id, 0)) as memberCount
+      FROM teams t
+      LEFT JOIN staff_users s ON t.lead_id = s.id AND s.is_active = 1
+      WHERE t.id = ?
+      LIMIT 1
+    `, [teamId]);
+
+    const r = updatedRows[0];
+    return res.status(200).json({
+      success: true,
+      message: `Team "${newName}" updated successfully.`,
+      data: {
+        id: String(r.id),
+        name: r.name,
+        leadId: r.leadId ? String(r.leadId) : null,
+        leadName: r.leadName || '',
+        leadPhone: r.leadPhone || '',
+        leadEmail: r.leadEmail || '',
+        memberCount: Number(r.memberCount) || 0,
+      },
+    });
+  } catch (err) {
+    try { await connection.rollback(); } catch (_) {}
+    next(err);
+  } finally {
+    connection.release();
+  }
+}
+
+/**
+ * 18. DELETE /teams/:id (MD only)
+ * Blocked if any active members are still assigned to this team.
+ */
+async function deleteTeam(req, res, next) {
+  const connection = await pool.getConnection();
+  try {
+    const teamId = req.params.id;
+    const [teamRows] = await connection.query('SELECT * FROM teams WHERE id = ? LIMIT 1', [teamId]);
+    if (teamRows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Team not found.' });
+    }
+    const team = teamRows[0];
+
+    const [memRows] = await connection.query(
+      'SELECT COUNT(*) as cnt FROM staff_users WHERE team_id = ? AND is_active = 1 AND id != COALESCE(?, 0)',
+      [teamId, team.lead_id]
+    );
+    const memberCount = Number(memRows[0]?.cnt || 0);
+    if (memberCount > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot delete team "${team.name}": ${memberCount} active member(s) are still in this team. Remove or reassign them first.`,
+      });
+    }
+
+    await connection.beginTransaction();
+    await connection.query('UPDATE staff_users SET team_id = NULL WHERE team_id = ?', [teamId]);
+    await connection.query('DELETE FROM teams WHERE id = ?', [teamId]);
+    await connection.commit();
+
+    return res.status(200).json({
+      success: true,
+      message: `Team "${team.name}" deleted successfully.`,
+    });
+  } catch (err) {
+    try { await connection.rollback(); } catch (_) {}
+    next(err);
+  } finally {
+    connection.release();
+  }
+}
+
 module.exports = {
   getTeamLeads,
   createTeamLead,
   getTeamLeadById,
   getTeams,
+  createTeam,
+  updateTeam,
+  deleteTeam,
   generateNextStaffId,
 };

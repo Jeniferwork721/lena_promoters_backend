@@ -29,6 +29,10 @@ router.get('/team-leads', requireMD, crmTeam.getTeamLeads);
 router.post('/team-leads', requireMD, crmTeam.createTeamLead);
 router.get('/team-leads/:id', crmTeam.getTeamLeadById);
 router.get('/teams', requireMD, crmTeam.getTeams);
+router.post('/teams', requireMD, crmTeam.createTeam);
+router.put('/teams/:id', requireMD, crmTeam.updateTeam);
+router.patch('/teams/:id', requireMD, crmTeam.updateTeam);
+router.delete('/teams/:id', requireMD, crmTeam.deleteTeam);
 
 // ==========================================================
 // 4. EMPLOYEES (Section 4: #16 to #19)
@@ -38,6 +42,8 @@ router.post('/employees', requireMD, crmEmployee.createEmployee);
 router.get('/employees/:id', crmEmployee.getEmployeeById);
 router.put('/employees/:id', requireMD, crmEmployee.updateEmployee);
 router.patch('/employees/:id/assignment', requireMD, crmEmployee.updateEmployeeAssignment);
+router.patch('/employees/:id/relieve', requireMD, crmEmployee.relieveEmployee);
+router.patch('/employees/:id/reactivate', requireMD, crmEmployee.reactivateEmployee);
 router.delete('/employees/:id', requireMD, crmEmployee.deleteEmployee);
 router.delete('/staff/:staffId/account', requireMD, authController.deleteStaffAccount);
 
