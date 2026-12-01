@@ -521,7 +521,7 @@ async function getVisitors(req, res) {
 
     // 4. Follow-up filter ("followup required meas they cant see that perticularly in options"):
     if (follow_up_only === 'true' || follow_up_only === '1' || status === 'Follow-up Required' || status === 'Follow-up') {
-      conditions.push("(v.ticket_status = 'Follow-up Required' OR v.conclusion = 'Follow-up Required' OR v.conclusion = 'Follow-up Needed' OR (v.follow_up_date IS NOT NULL AND v.follow_up_date != '' AND v.ticket_status NOT IN ('Completed', 'Closed')))");
+      conditions.push("(v.ticket_status = 'Follow-up Required' OR v.conclusion = 'Follow-up Required' OR v.conclusion = 'Follow-up Needed' OR (v.follow_up_date IS NOT NULL AND v.ticket_status NOT IN ('Completed', 'Closed')))");
     } else if (status && status !== 'ALL') {
       conditions.push('v.ticket_status = ?');
       params.push(status.trim());
