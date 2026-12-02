@@ -149,6 +149,7 @@ router.patch('/gate-passes/:id/return', crmGatePass.recordReturn);
 // ==========================================================
 router.post('/visitors', crmVisitor.registerVisitor);
 router.get('/visitors', crmVisitor.getVisitors);
+router.get('/visitors/staff-names', crmVisitor.getStaffNames);
 router.get('/visitors/reports/summary', crmVisitor.getVisitorSummaryReport);
 router.get('/visitors/:id', crmVisitor.getVisitorById);
 router.patch('/visitors/:id/conclusion', crmVisitor.updateVisitorConclusion);
