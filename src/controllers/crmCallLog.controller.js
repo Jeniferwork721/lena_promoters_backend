@@ -329,12 +329,13 @@ async function getCallLogs(req, res, next) {
     const perms = Array.isArray(req.staff?.permissions)
       ? req.staff.permissions
       : (typeof req.staff?.permissions === 'string' ? JSON.parse(req.staff.permissions || '[]') : []);
-    // Company-wide Call Logs oversight: strictly MD, HR, or explicit all-staff oversight permissions
+    // Company-wide Call Logs oversight: strictly MD, HR, General Manager with call_logs, or explicit all-staff oversight permissions
     const isMD = ['ADMIN', 'SUPER_ADMIN', 'MD', 'HR'].includes(roleUpper) ||
       perms.includes('*') ||
       perms.includes('call_logs_all') ||
       perms.includes('reports_all') ||
-      perms.includes('reports_employee');
+      perms.includes('reports_employee') ||
+      (roleUpper === 'GENERAL_MANAGER' && perms.includes('call_logs'));
 
     const managedTeamIds = await getManagedTeamIds(callerId, req.staff);
     const hasManagedTeams = managedTeamIds.length > 0;
@@ -346,7 +347,7 @@ async function getCallLogs(req, res, next) {
     const isSingleEmployee = !isMD && !isLead && !hasManagedTeams;
 
     const page = Math.max(1, parseInt(req.query.page || '1', 10));
-    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || '100', 10)));
+    const limit = Math.min(500, Math.max(1, parseInt(req.query.limit || '100', 10)));
     const offset = (page - 1) * limit;
 
     const { staffId, type, status, q, from, to, mineOnly } = req.query;

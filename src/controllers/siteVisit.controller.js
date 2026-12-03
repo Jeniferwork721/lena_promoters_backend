@@ -52,11 +52,53 @@ function parsePermissions(perms) {
   return [];
 }
 
+function isBookingAuthority({ role, designation, permissions }) {
+  const roleLower = String(role || '').trim().toLowerCase();
+  const desigLower = String(designation || '').trim().toLowerCase();
+  const perms = parsePermissions(permissions);
+
+  if (['md', 'admin', 'super_admin', 'sales_head', 'general_manager'].includes(roleLower)) {
+    return true;
+  }
+  if (perms.includes('*') || perms.includes('booking_manage')) {
+    return true;
+  }
+  const execPrefixes = [
+    'sales head',
+    'general manager',
+    'overall manager',
+    'cfo',
+    'creator',
+    'managing director',
+    'executive manager',
+    'chief financial officer',
+  ];
+  if (execPrefixes.some((prefix) => desigLower.startsWith(prefix) || desigLower.includes(prefix))) {
+    return true;
+  }
+  return false;
+}
+
+function hasBookingOrRegistrationChange(existing, incoming, isFullReplace = false) {
+  const keys = ['booking', 'bookingHandoff', 'registration'];
+  for (const k of keys) {
+    if (!isFullReplace && !Object.prototype.hasOwnProperty.call(incoming, k)) {
+      continue;
+    }
+    const prevVal = existing?.[k] ?? null;
+    const nextVal = incoming?.[k] ?? null;
+    if (JSON.stringify(prevVal) !== JSON.stringify(nextVal)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function getVisitViewerContext(reqStaff) {
   if (!reqStaff) return null;
   const staffId = reqStaff.id;
   if (staffId === 'admin-api') {
-    return { scope: 'ALL', ids: new Set() };
+    return { scope: 'ALL', ids: new Set(), isBookingAuthority: true };
   }
 
   const [rows] = await pool.query(
@@ -64,23 +106,24 @@ async function getVisitViewerContext(reqStaff) {
     [staffId]
   );
   const dbUser = rows[0] || {};
-  const roleUpper = String(dbUser.role || reqStaff.role || '').toUpperCase();
-  const desigLower = String(dbUser.designation || reqStaff.designation || '').toLowerCase();
+  const role = dbUser.role || reqStaff.role || '';
+  const designation = dbUser.designation || reqStaff.designation || '';
   const perms = parsePermissions(dbUser.permissions || reqStaff.permissions);
 
+  const bookingAuth = isBookingAuthority({ role, designation, permissions: perms });
+  const roleUpper = String(role).toUpperCase();
+  const desigLower = String(designation).toLowerCase();
+
   const isAllViewer =
-    ['ADMIN', 'SUPER_ADMIN', 'MD', 'GENERAL_MANAGER', 'HR', 'HR_MANAGER', 'SALES_HEAD'].includes(roleUpper) ||
-    perms.includes('*') ||
+    bookingAuth ||
+    ['HR', 'HR_MANAGER'].includes(roleUpper) ||
     perms.includes('reports_all') ||
     perms.includes('all_branches') ||
-    desigLower.includes('managing director') ||
-    desigLower.includes('sales head') ||
-    desigLower.includes('general manager') ||
     desigLower.includes('it head') ||
     desigLower.includes('hr');
 
   if (isAllViewer) {
-    return { scope: 'ALL', ids: new Set() };
+    return { scope: 'ALL', ids: new Set(), isBookingAuthority: bookingAuth };
   }
 
   const selfIds = new Set(
@@ -116,10 +159,10 @@ async function getVisitViewerContext(reqStaff) {
         if (m.employee_id) selfIds.add(String(m.employee_id).trim().toLowerCase());
       });
     }
-    return { scope: 'TEAM', ids: selfIds };
+    return { scope: 'TEAM', ids: selfIds, isBookingAuthority: false };
   }
 
-  return { scope: 'SELF', ids: selfIds };
+  return { scope: 'SELF', ids: selfIds, isBookingAuthority: false };
 }
 
 function canAccessVisit(record, ctx) {
@@ -401,6 +444,13 @@ async function replaceSiteVisit(req, res, next) {
       return res.status(422).json({ success: false, message: 'Invalid site visit payload.' });
     }
 
+    if (!ctx.isBookingAuthority && hasBookingOrRegistrationChange(existing, body, true)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Forbidden: Only a booking authority can write booking or registration fields.',
+      });
+    }
+
     const now = new Date().toISOString();
     const savedRecord = {
       ...body,
@@ -449,6 +499,12 @@ async function updateSiteVisit(req, res, next) {
       }
 
       const patch = req.body || {};
+      if (!ctx.isBookingAuthority && hasBookingOrRegistrationChange(existing, patch, false)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Forbidden: Only a booking authority can write booking or registration fields.',
+        });
+      }
       const now = new Date().toISOString();
       const merged = {
         ...existing,
