@@ -17,6 +17,7 @@ const crmGatePass = require('../controllers/crmGatePass.controller');
 const crmVisitor = require('../controllers/crmVisitor.controller');
 const crmFollowup = require('../controllers/crmFollowup.controller');
 const crmCandidate = require('../controllers/crmCandidate.controller');
+const whatsappController = require('../controllers/whatsapp.controller');
 const authController = require('../controllers/auth.controller');
 
 // All CRM endpoints require staff token authentication
@@ -175,5 +176,10 @@ router.post('/hr-candidates', crmCandidate.createCandidate);
 router.get('/hr-candidates', crmCandidate.getCandidates);
 router.patch('/hr-candidates/:id', crmCandidate.updateCandidate);
 router.delete('/hr-candidates/:id', crmCandidate.deleteCandidate);
+
+// ==========================================================
+// 18. WHATSAPP ASKEVA INTEGRATION (Jenifer only)
+// ==========================================================
+router.post('/whatsapp/askeva-send', whatsappController.sendAskEvaTemplate);
 
 module.exports = router;
