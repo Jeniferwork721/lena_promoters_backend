@@ -156,6 +156,7 @@ router.patch('/visitors/:id/conclusion', crmVisitor.updateVisitorConclusion);
 router.patch('/visitors/:id/refreshment', crmVisitor.updateVisitorRefreshment);
 router.patch('/visitors/:id/exit', crmVisitor.updateVisitorExit);
 router.patch('/visitors/:id/close', crmVisitor.closeVisitorTicket);
+router.delete('/visitors/:id', crmVisitor.deleteVisitor);
 
 // ==========================================================
 // 16. CRM FOLLOW-UPS (v2.2)

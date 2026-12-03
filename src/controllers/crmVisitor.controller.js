@@ -1228,6 +1228,47 @@ async function getStaffNames(req, res) {
   }
 }
 
+/**
+ * Delete Visitor (Management only - for removing test entries)
+ * DELETE /api/v1/visitors/:id
+ */
+async function deleteVisitor(req, res, next) {
+  try {
+    const callerId = req.staff?.id;
+    const caller = callerId ? await getCallerStaff(callerId) : null;
+    const roleUpper = String(caller?.role || req.staff?.role || '').toUpperCase();
+    const isMgmt =
+      caller?.isMD ||
+      caller?.canViewAllBranches ||
+      ['ADMIN', 'SUPER_ADMIN', 'MD', 'GENERAL_MANAGER', 'IT_HEAD', 'HR'].includes(roleUpper);
+
+    if (!isMgmt) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied: Only Management can delete visitor records.',
+      });
+    }
+
+    const { id } = req.params;
+    const [existing] = await pool.query('SELECT id, visitor_id, name FROM visitors WHERE id = ? LIMIT 1', [id]);
+    if (existing.length === 0) {
+      return res.status(404).json({ success: false, message: 'Visitor record not found.' });
+    }
+
+    try {
+      await pool.query('DELETE FROM visitor_ticket_history WHERE visitor_id = ?', [id]);
+    } catch (_) {}
+    await pool.query('DELETE FROM visitors WHERE id = ?', [id]);
+
+    return res.status(200).json({
+      success: true,
+      message: `Visitor ${existing[0].name} (${existing[0].visitor_id || id}) deleted successfully.`,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   registerVisitor,
   getVisitors,
@@ -1238,4 +1279,5 @@ module.exports = {
   closeVisitorTicket,
   getVisitorSummaryReport,
   getStaffNames,
+  deleteVisitor,
 };
