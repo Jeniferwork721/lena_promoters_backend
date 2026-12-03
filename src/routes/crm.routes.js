@@ -99,6 +99,7 @@ router.post('/config/options/add-item', crmConfig.addConfigOptionItem);
 // 10. ADMIN RESET EARLY DATA
 // ==========================================================
 router.post('/admin/reset-early-data', requireMD, crmConfig.resetEarlyTestData);
+router.post('/admin/reset-leave-gatepass', requireMD, crmConfig.resetLeaveAndGatePassData);
 
 // ==========================================================
 // 11. STAFF PHONE CALL LOGS (Mobile Sync -> CRM Call Entry)

@@ -201,10 +201,38 @@ async function resetEarlyTestData(req, res, next) {
   }
 }
 
+/**
+ * Clear all test Leave, Permission, and Gate Pass records (MD / Admin only)
+ * POST /api/v1/admin/reset-leave-gatepass
+ */
+async function resetLeaveAndGatePassData(req, res, next) {
+  const connection = await pool.getConnection();
+  try {
+    await connection.query('SET FOREIGN_KEY_CHECKS = 0');
+    const [leaveRes] = await connection.query('DELETE FROM `leave_applications`');
+    const [gatePassRes] = await connection.query('DELETE FROM `gate_passes`');
+    await connection.query('SET FOREIGN_KEY_CHECKS = 1');
+
+    return res.status(200).json({
+      success: true,
+      message: 'All leave, permission, and gate pass test records removed successfully.',
+      deleted: {
+        leavesAndPermissions: leaveRes.affectedRows,
+        gatePasses: gatePassRes.affectedRows,
+      },
+    });
+  } catch (err) {
+    next(err);
+  } finally {
+    connection.release();
+  }
+}
+
 module.exports = {
   getConfigOptions,
   getConfigOptionList,
   updateConfigOptionList,
   addConfigOptionItem,
   resetEarlyTestData,
+  resetLeaveAndGatePassData,
 };
