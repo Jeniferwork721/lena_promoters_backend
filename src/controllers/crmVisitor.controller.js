@@ -76,6 +76,8 @@ function formatVisitor(v) {
     ticketId: v.ticket_id || `TKT-VIS-${v.id}`,
     name: v.name,
     mobileNumber: v.mobile_number,
+    location: v.visitor_location || v.location || '',
+    visitorLocation: v.visitor_location || v.location || '',
     purposeOfVisit: v.purpose_of_visit,
     personToMeet: v.person_to_meet,
     personToMeetId: v.person_to_meet_id,
@@ -271,6 +273,9 @@ async function registerVisitor(req, res) {
       name,
       mobileNumber,
       mobile_number,
+      visitorLocation,
+      visitor_location,
+      location,
       purposeOfVisit,
       purpose_of_visit,
       personToMeet,
@@ -344,6 +349,7 @@ async function registerVisitor(req, res) {
     }
 
     const finalBranchId = branchId || branch_id || null;
+    const finalVisitorLocation = (visitorLocation || visitor_location || location || '').trim();
     const finalReferred = (referredBy || referred_by || '').trim();
     const finalRefreshment = (refreshmentStatus || refreshment_status || 'Not Offered');
     const finalInitialRemarks = (initialRemarks || initial_remarks || '').trim();
@@ -364,16 +370,17 @@ async function registerVisitor(req, res) {
 
     const [insertResult] = await pool.query(
       `INSERT INTO visitors (
-        visitor_id, ticket_id, name, mobile_number, purpose_of_visit,
+        visitor_id, ticket_id, name, mobile_number, visitor_location, purpose_of_visit,
         person_to_meet, person_to_meet_id, branch_id, branch_name, referred_by,
         refreshment_status, initial_remarks, registered_by_id, registered_by_name,
         visit_date, visit_time, in_time, out_time, ticket_status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Open')`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Open')`,
       [
         visitorId,
         ticketId,
         visitorName,
         phone,
+        finalVisitorLocation || null,
         purpose,
         toMeet,
         toMeetId,
@@ -1269,10 +1276,176 @@ async function deleteVisitor(req, res, next) {
   }
 }
 
+/**
+ * PUT /visitors/:id
+ * Full edit of visitor details (Front Office / Management / Registrar)
+ */
+async function updateVisitor(req, res) {
+  try {
+    const callerId = req.staff?.id;
+    if (!callerId) {
+      return res.status(401).json({ success: false, message: 'Authentication required' });
+    }
+
+    const caller = await getCallerStaff(callerId);
+    if (!caller) {
+      return res.status(404).json({ success: false, message: 'Staff user profile not found' });
+    }
+
+    const { id } = req.params;
+    const [existingRows] = await pool.query('SELECT * FROM visitors WHERE id = ? LIMIT 1', [id]);
+    if (existingRows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Visitor record not found' });
+    }
+    const existing = existingRows[0];
+
+    const canEdit = caller.isFrontOffice || caller.isManager || Number(existing.registered_by_id) === Number(caller.id);
+    if (!canEdit) {
+      return res.status(403).json({ success: false, message: 'Access denied: Only Front Office, Management, or the registrar can edit visitor details.' });
+    }
+
+    const {
+      name,
+      mobileNumber,
+      mobile_number,
+      visitorLocation,
+      visitor_location,
+      location,
+      purposeOfVisit,
+      purpose_of_visit,
+      personToMeet,
+      person_to_meet,
+      personToMeetId,
+      person_to_meet_id,
+      branchName,
+      branch_name,
+      referredBy,
+      referred_by,
+      refreshmentStatus,
+      refreshment_status,
+      initialRemarks,
+      initial_remarks,
+      visitDate,
+      visit_date,
+      visitTime,
+      visit_time,
+      inTime,
+      in_time,
+      outTime,
+      out_time,
+    } = req.body;
+
+    const visitorName = (name != null ? name : existing.name || '').trim();
+    const phoneRaw = mobileNumber != null ? mobileNumber : (mobile_number != null ? mobile_number : existing.mobile_number);
+    const phone = String(phoneRaw || '').trim().replace(/\D/g, '').slice(-10);
+    const purpose = (purposeOfVisit != null ? purposeOfVisit : (purpose_of_visit != null ? purpose_of_visit : existing.purpose_of_visit || 'Land Enquiry')).trim();
+    const toMeet = (personToMeet != null ? personToMeet : (person_to_meet != null ? person_to_meet : existing.person_to_meet || '')).trim();
+    const rawToMeetId = personToMeetId !== undefined ? personToMeetId : (person_to_meet_id !== undefined ? person_to_meet_id : existing.person_to_meet_id);
+
+    if (!visitorName) {
+      return res.status(400).json({ success: false, message: 'Visitor name is required' });
+    }
+    if (!phone || phone.length < 10) {
+      return res.status(400).json({ success: false, message: 'Valid 10-digit mobile number is required' });
+    }
+    if (!toMeet) {
+      return res.status(400).json({ success: false, message: 'Person to meet is required' });
+    }
+
+    let toMeetId = existing.person_to_meet_id || null;
+    if (rawToMeetId != null && String(rawToMeetId).trim() !== '') {
+      const [meetRows] = await pool.query(
+        'SELECT id FROM staff_users WHERE id = ? OR employee_id = ? LIMIT 1',
+        [rawToMeetId, String(rawToMeetId)]
+      );
+      if (meetRows.length > 0) {
+        toMeetId = meetRows[0].id;
+      } else if (/^\d+$/.test(String(rawToMeetId))) {
+        toMeetId = Number(rawToMeetId);
+      }
+    } else if (toMeet && toMeet !== existing.person_to_meet) {
+      const cleanToMeet = toMeet.replace(/\s*\(.*?\)\s*/g, '').replace(/\s*-\s*.*$/, '').trim();
+      const [meetRows] = await pool.query(
+        'SELECT id FROM staff_users WHERE LOWER(TRIM(full_name)) = LOWER(TRIM(?)) OR LOWER(TRIM(full_name)) = LOWER(TRIM(?)) LIMIT 1',
+        [toMeet, cleanToMeet]
+      );
+      toMeetId = meetRows.length > 0 ? meetRows[0].id : null;
+    }
+
+    const finalLocation = (visitorLocation !== undefined ? visitorLocation : (visitor_location !== undefined ? visitor_location : (location !== undefined ? location : existing.visitor_location || ''))).trim();
+    const finalBranch = (caller.isMD || caller.canViewAllBranches) && (branchName || branch_name)
+      ? String(branchName || branch_name).trim()
+      : (existing.branch_name || caller.branch);
+    const finalReferred = (referredBy !== undefined ? referredBy : (referred_by !== undefined ? referred_by : existing.referred_by || '')).trim();
+    const finalRefreshment = refreshmentStatus || refreshment_status || existing.refreshment_status || 'Not Offered';
+    const finalRemarks = (initialRemarks !== undefined ? initialRemarks : (initial_remarks !== undefined ? initial_remarks : existing.initial_remarks || '')).trim();
+    const finalVisitDate = formatDateToYmd(visitDate || visit_date || existing.visit_date) || formatDateToYmd(new Date());
+    const finalVisitTime = (visitTime !== undefined ? visitTime : (visit_time !== undefined ? visit_time : existing.visit_time || '')).trim();
+    const finalInTime = (inTime !== undefined ? inTime : (in_time !== undefined ? in_time : existing.in_time || '')).trim() || null;
+    const finalOutTime = (outTime !== undefined ? outTime : (out_time !== undefined ? out_time : existing.out_time || '')).trim() || null;
+
+    await pool.query(
+      `UPDATE visitors SET
+        name = ?, mobile_number = ?, visitor_location = ?, purpose_of_visit = ?,
+        person_to_meet = ?, person_to_meet_id = ?, branch_name = ?, referred_by = ?,
+        refreshment_status = ?, initial_remarks = ?, visit_date = ?, visit_time = ?,
+        in_time = ?, out_time = ?
+       WHERE id = ?`,
+      [
+        visitorName,
+        phone,
+        finalLocation || null,
+        purpose,
+        toMeet,
+        toMeetId,
+        finalBranch,
+        finalReferred || null,
+        finalRefreshment,
+        finalRemarks || null,
+        finalVisitDate,
+        finalVisitTime,
+        finalInTime,
+        finalOutTime,
+        id,
+      ]
+    );
+
+    try {
+      await pool.query(
+        `INSERT INTO visitor_ticket_history (
+          visitor_id, ticket_id, action, old_status, new_status, remarks,
+          updated_by_id, updated_by_name, updated_by_role
+        ) VALUES (?, ?, 'EDITED', ?, ?, ?, ?, ?, ?)`,
+        [
+          id,
+          existing.ticket_id,
+          existing.ticket_status || 'Open',
+          existing.ticket_status || 'Open',
+          'Visitor details updated',
+          caller.id,
+          caller.full_name,
+          caller.role || 'Staff',
+        ]
+      );
+    } catch (_) {}
+
+    const [updatedRows] = await pool.query('SELECT * FROM visitors WHERE id = ?', [id]);
+    return res.status(200).json({
+      success: true,
+      message: 'Visitor details updated successfully',
+      data: formatVisitor(updatedRows[0]),
+    });
+  } catch (err) {
+    console.error('Error in updateVisitor:', err);
+    return res.status(500).json({ success: false, message: err.message || 'Internal server error updating visitor' });
+  }
+}
+
 module.exports = {
   registerVisitor,
   getVisitors,
   getVisitorById,
+  updateVisitor,
   updateVisitorConclusion,
   updateVisitorRefreshment,
   updateVisitorExit,

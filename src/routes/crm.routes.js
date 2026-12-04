@@ -154,6 +154,7 @@ router.get('/visitors', crmVisitor.getVisitors);
 router.get('/visitors/staff-names', crmVisitor.getStaffNames);
 router.get('/visitors/reports/summary', crmVisitor.getVisitorSummaryReport);
 router.get('/visitors/:id', crmVisitor.getVisitorById);
+router.put('/visitors/:id', crmVisitor.updateVisitor);
 router.patch('/visitors/:id/conclusion', crmVisitor.updateVisitorConclusion);
 router.patch('/visitors/:id/refreshment', crmVisitor.updateVisitorRefreshment);
 router.patch('/visitors/:id/exit', crmVisitor.updateVisitorExit);

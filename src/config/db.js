@@ -1312,6 +1312,7 @@ async function initializeDatabase() {
         \`ticket_id\` VARCHAR(64) NOT NULL UNIQUE,
         \`name\` VARCHAR(150) NOT NULL,
         \`mobile_number\` VARCHAR(20) NOT NULL,
+        \`visitor_location\` VARCHAR(150) NULL,
         \`purpose_of_visit\` VARCHAR(60) NOT NULL,
         \`person_to_meet\` VARCHAR(150) NOT NULL,
         \`person_to_meet_id\` INT NULL,
@@ -1390,6 +1391,9 @@ async function initializeDatabase() {
       }
       if (!colNames.includes('out_time')) {
         await connection.query('ALTER TABLE `visitors` ADD COLUMN `out_time` VARCHAR(20) NULL COMMENT "Exit time (set after refreshment update)"');
+      }
+      if (!colNames.includes('visitor_location')) {
+        await connection.query('ALTER TABLE `visitors` ADD COLUMN `visitor_location` VARCHAR(150) NULL COMMENT "Visitor native place / location"');
       }
     } catch (err) {
       console.log('ℹ️ Could not verify/add in_time and out_time columns to visitors table');
