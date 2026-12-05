@@ -79,6 +79,16 @@ function isBookingAuthority({ role, designation, permissions }) {
   return false;
 }
 
+function isLoanAuthority({ role, permissions }) {
+  const roleLower = String(role || '').trim().toLowerCase();
+  const perms = parsePermissions(permissions);
+  return (
+    ['md', 'admin', 'super_admin'].includes(roleLower) ||
+    perms.includes('*') ||
+    perms.includes('loan_manage')
+  );
+}
+
 function hasBookingOrRegistrationChange(existing, incoming, isFullReplace = false) {
   const keys = ['booking', 'bookingHandoff', 'registration'];
   for (const k of keys) {
@@ -94,11 +104,48 @@ function hasBookingOrRegistrationChange(existing, incoming, isFullReplace = fals
   return false;
 }
 
+function hasOnlyLoanOrEmiChange(existing, incoming, isFullReplace = false) {
+  for (const k of ['bookingHandoff', 'registration']) {
+    if (isFullReplace || Object.prototype.hasOwnProperty.call(incoming, k)) {
+      if (JSON.stringify(existing?.[k] ?? null) !== JSON.stringify(incoming?.[k] ?? null)) {
+        return false;
+      }
+    }
+  }
+  if (!isFullReplace && !Object.prototype.hasOwnProperty.call(incoming, 'booking')) {
+    return true;
+  }
+  const prevBooking = (existing?.booking && typeof existing.booking === 'object') ? existing.booking : {};
+  const nextBooking = (incoming?.booking && typeof incoming.booking === 'object') ? incoming.booking : {};
+  const allKeys = new Set([...Object.keys(prevBooking), ...Object.keys(nextBooking)]);
+  for (const k of allKeys) {
+    if (k === 'loan' || k === 'emi') continue;
+    if (!isFullReplace && !Object.prototype.hasOwnProperty.call(nextBooking, k)) continue;
+    if (JSON.stringify(prevBooking[k] ?? null) !== JSON.stringify(nextBooking[k] ?? null)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function canWriteBookingOrRegistration(existing, incoming, ctx, isFullReplace = false) {
+  if (!hasBookingOrRegistrationChange(existing, incoming, isFullReplace)) {
+    return true;
+  }
+  if (ctx.isBookingAuthority) {
+    return true;
+  }
+  if (ctx.isLoanAuthority && hasOnlyLoanOrEmiChange(existing, incoming, isFullReplace)) {
+    return true;
+  }
+  return false;
+}
+
 async function getVisitViewerContext(reqStaff) {
   if (!reqStaff) return null;
   const staffId = reqStaff.id;
   if (staffId === 'admin-api') {
-    return { scope: 'ALL', ids: new Set(), isBookingAuthority: true };
+    return { scope: 'ALL', ids: new Set(), isBookingAuthority: true, isLoanAuthority: true };
   }
 
   const [rows] = await pool.query(
@@ -111,11 +158,13 @@ async function getVisitViewerContext(reqStaff) {
   const perms = parsePermissions(dbUser.permissions || reqStaff.permissions);
 
   const bookingAuth = isBookingAuthority({ role, designation, permissions: perms });
+  const loanAuth = isLoanAuthority({ role, permissions: perms });
   const roleUpper = String(role).toUpperCase();
   const desigLower = String(designation).toLowerCase();
 
   const isAllViewer =
     bookingAuth ||
+    loanAuth ||
     ['HR', 'HR_MANAGER'].includes(roleUpper) ||
     perms.includes('reports_all') ||
     perms.includes('all_branches') ||
@@ -123,7 +172,7 @@ async function getVisitViewerContext(reqStaff) {
     desigLower.includes('hr');
 
   if (isAllViewer) {
-    return { scope: 'ALL', ids: new Set(), isBookingAuthority: bookingAuth };
+    return { scope: 'ALL', ids: new Set(), isBookingAuthority: bookingAuth, isLoanAuthority: loanAuth };
   }
 
   const selfIds = new Set(
@@ -159,10 +208,10 @@ async function getVisitViewerContext(reqStaff) {
         if (m.employee_id) selfIds.add(String(m.employee_id).trim().toLowerCase());
       });
     }
-    return { scope: 'TEAM', ids: selfIds, isBookingAuthority: false };
+    return { scope: 'TEAM', ids: selfIds, isBookingAuthority: false, isLoanAuthority: loanAuth };
   }
 
-  return { scope: 'SELF', ids: selfIds, isBookingAuthority: false };
+  return { scope: 'SELF', ids: selfIds, isBookingAuthority: false, isLoanAuthority: loanAuth };
 }
 
 function canAccessVisit(record, ctx) {
@@ -444,10 +493,10 @@ async function replaceSiteVisit(req, res, next) {
       return res.status(422).json({ success: false, message: 'Invalid site visit payload.' });
     }
 
-    if (!ctx.isBookingAuthority && hasBookingOrRegistrationChange(existing, body, true)) {
+    if (!canWriteBookingOrRegistration(existing, body, ctx, true)) {
       return res.status(403).json({
         success: false,
-        message: 'Forbidden: Only a booking authority can write booking or registration fields.',
+        message: 'Forbidden: Only a booking authority (or Loan & EMI Officer for loan/emi fields) can write booking or registration fields.',
       });
     }
 
@@ -499,16 +548,29 @@ async function updateSiteVisit(req, res, next) {
       }
 
       const patch = req.body || {};
-      if (!ctx.isBookingAuthority && hasBookingOrRegistrationChange(existing, patch, false)) {
+      if (!canWriteBookingOrRegistration(existing, patch, ctx, false)) {
         return res.status(403).json({
           success: false,
-          message: 'Forbidden: Only a booking authority can write booking or registration fields.',
+          message: 'Forbidden: Only a booking authority (or Loan & EMI Officer for loan/emi fields) can write booking or registration fields.',
         });
       }
       const now = new Date().toISOString();
+      const mergedBooking = (patch.booking && typeof patch.booking === 'object' && existing.booking && typeof existing.booking === 'object')
+        ? {
+            ...existing.booking,
+            ...patch.booking,
+            ...(patch.booking.emi && existing.booking.emi
+              ? { emi: { ...existing.booking.emi, ...patch.booking.emi } }
+              : {}),
+            ...(patch.booking.loan && existing.booking.loan
+              ? { loan: { ...existing.booking.loan, ...patch.booking.loan } }
+              : {}),
+          }
+        : (patch.booking !== undefined ? patch.booking : existing.booking);
       const merged = {
         ...existing,
         ...patch,
+        ...(mergedBooking !== undefined ? { booking: mergedBooking } : {}),
         id: String(row.id),
         v: patch.v ?? existing.v ?? 2,
         createdAt: existing.createdAt || now,
