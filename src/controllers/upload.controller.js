@@ -1,4 +1,5 @@
 const path = require('path');
+const { parseResumeFile } = require('../utils/resumeParser');
 
 /**
  * 1. Upload Payment Receipt Screenshot (Used by Staff during coupon verification)
@@ -85,6 +86,7 @@ async function uploadResume(req, res, next) {
 
     const baseUrl = process.env.BASE_URL || `${req.protocol}://${req.get('host')}`;
     const fileUrl = `${baseUrl}/uploads/resumes/${file.filename}`;
+    const extracted = file.path ? await parseResumeFile(file.path, file.mimetype) : {};
 
     return res.status(201).json({
       success: true,
@@ -97,6 +99,7 @@ async function uploadResume(req, res, next) {
         url: fileUrl,
       },
       url: fileUrl,
+      extracted,
     });
   } catch (err) {
     next(err);
