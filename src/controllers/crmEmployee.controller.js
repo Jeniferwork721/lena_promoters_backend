@@ -14,6 +14,28 @@ function parseJsonSafe(val, fallback = []) {
   }
 }
 
+function formatDateYmd(val) {
+  if (!val) return null;
+  if (val instanceof Date) {
+    if (Number.isNaN(val.getTime())) return null;
+    const y = val.getFullYear();
+    const m = String(val.getMonth() + 1).padStart(2, '0');
+    const d = String(val.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  const s = String(val).trim();
+  const iso = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (iso) return iso[1];
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime())) {
+    const y = parsed.getFullYear();
+    const m = String(parsed.getMonth() + 1).padStart(2, '0');
+    const d = String(parsed.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  return null;
+}
+
 /**
  * 16. GET /employees (MD all, Lead own team)
  * Filters: teamId, leadId, unassigned=true, q (name or phone).
@@ -229,8 +251,8 @@ async function getEmployees(req, res, next) {
       mustChangePassword: r.mustChangePassword != null ? Number(r.mustChangePassword) : 0,
       isPasswordChanged: Boolean(r.hasAccount && r.plain_password && r.plain_password !== 'Lena@1234' && (!r.mustChangePassword || Number(r.mustChangePassword) === 0)),
       isProfileCompleted: Boolean(r.isProfileCompleted || (r.email && r.dob && r.phone)),
-      dob: r.dob ? String(r.dob).slice(0, 10) : null,
-      marriageDate: r.marriageDate ? String(r.marriageDate).slice(0, 10) : null,
+      dob: formatDateYmd(r.dob),
+      marriageDate: formatDateYmd(r.marriageDate),
       personalPhone: r.personalPhone || null,
       address: r.address || null,
       maritalStatus: r.maritalStatus || null,
@@ -243,9 +265,9 @@ async function getEmployees(req, res, next) {
       panDoc: r.panDoc || null,
       actingDelegateId: r.actingDelegateId || null,
       actingDelegateName: r.actingDelegateName || null,
-      actingDelegateUntil: r.actingDelegateUntil || null,
+      actingDelegateUntil: formatDateYmd(r.actingDelegateUntil),
       isActive: r.isActive === undefined ? true : Boolean(Number(r.isActive)),
-      relievingDate: r.relievingDate ? String(r.relievingDate).slice(0, 10) : null,
+      relievingDate: formatDateYmd(r.relievingDate),
       relievingReason: r.relievingReason || null,
       createdAt: r.createdAt,
     }));
@@ -287,6 +309,9 @@ async function createEmployee(req, res, next) {
       working_hours,
       personalEmail,
       personal_email,
+      personalPhone,
+      personal_phone,
+      dob,
       aadharNo,
       aadhar_no,
       aadharDoc,
@@ -363,9 +388,24 @@ async function createEmployee(req, res, next) {
     if (phoneExists.length > 0) {
       return res.status(409).json({
         success: false,
-        message: 'Phone number is already registered across staff.',
+        message: 'Phone number is already registered. Please use a different phone number.',
         errors: { phone: 'Already registered' },
       });
+    }
+
+    // Email uniqueness check across all staff (if provided, otherwise auto-generated)
+    if (email && email.trim()) {
+      const [emailExists] = await pool.query(
+        'SELECT id FROM staff_users WHERE email = ? LIMIT 1',
+        [cleanEmail]
+      );
+      if (emailExists.length > 0) {
+        return res.status(409).json({
+          success: false,
+          message: 'Email address is already registered. Please use a different email address.',
+          errors: { email: 'Already registered' },
+        });
+      }
     }
 
     // Resolve team assignment
@@ -624,8 +664,8 @@ async function getEmployeeById(req, res, next) {
         mustChangePassword: employee.mustChangePassword != null ? Number(employee.mustChangePassword) : 0,
         isPasswordChanged: Boolean(employee.hasAccount && employee.plain_password && employee.plain_password !== 'Lena@1234' && (!employee.mustChangePassword || Number(employee.mustChangePassword) === 0)),
         isProfileCompleted: Boolean(employee.isProfileCompleted || (employee.email && employee.dob && employee.phone)),
-        dob: employee.dob ? String(employee.dob).slice(0, 10) : null,
-        marriageDate: employee.marriageDate ? String(employee.marriageDate).slice(0, 10) : null,
+        dob: formatDateYmd(employee.dob),
+        marriageDate: formatDateYmd(employee.marriageDate),
         personalPhone: employee.personalPhone || null,
         address: employee.address || null,
         maritalStatus: employee.maritalStatus || null,
@@ -753,6 +793,9 @@ async function updateEmployee(req, res, next) {
       working_hours,
       personalEmail,
       personal_email,
+      personalPhone,
+      personal_phone,
+      dob,
       aadharNo,
       aadhar_no,
       aadharDoc,
@@ -784,6 +827,8 @@ async function updateEmployee(req, res, next) {
     const cleanDepartment = String((department !== undefined ? department : (currentEmp.department || '')) || '').trim();
     const cleanWorkingHours = String((workingHours !== undefined ? workingHours : (working_hours !== undefined ? working_hours : currentEmp.working_hours)) || '09:00 AM - 06:00 PM').trim();
     const cleanPersonalEmail = personalEmail !== undefined ? (personalEmail || '').trim() : (personal_email !== undefined ? (personal_email || '').trim() : (currentEmp.personal_email || null));
+    const cleanPersonalPhone = personalPhone !== undefined ? String(personalPhone || '').replace(/[^0-9]/g, '') || null : (personal_phone !== undefined ? String(personal_phone || '').replace(/[^0-9]/g, '') || null : (currentEmp.personal_phone || null));
+    const cleanDob = dob !== undefined ? (formatDateYmd(dob) || null) : (formatDateYmd(currentEmp.dob) || null);
     const cleanAadharNo = aadharNo !== undefined ? (aadharNo || '').trim() : (aadhar_no !== undefined ? (aadhar_no || '').trim() : (currentEmp.aadhar_no || null));
     const cleanAadharDoc = aadharDoc !== undefined ? (aadharDoc || '').trim() : (aadhar_doc !== undefined ? (aadhar_doc || '').trim() : (currentEmp.aadhar_doc || null));
     const cleanPanNo = panNo !== undefined ? (panNo || '').trim().toUpperCase() : (pan_no !== undefined ? (pan_no || '').trim().toUpperCase() : (currentEmp.pan_no || null));
@@ -820,6 +865,17 @@ async function updateEmployee(req, res, next) {
     );
     if (phoneExists.length > 0) {
       return res.status(409).json({ success: false, message: 'Phone number is already registered with another staff member.', errors: { phone: 'Duplicate' } });
+    }
+
+    // Email uniqueness check against OTHER staff members (if email is being changed)
+    if (email !== undefined || email !== null) {
+      const [emailExists] = await pool.query(
+        'SELECT id FROM staff_users WHERE email = ? AND id != ? LIMIT 1',
+        [cleanEmail, employeeId]
+      );
+      if (emailExists.length > 0) {
+        return res.status(409).json({ success: false, message: 'Email address is already registered with another staff member.', errors: { email: 'Duplicate' } });
+      }
     }
 
     let finalTeamId = isExecutiveRole ? null : currentEmp.team_id;
@@ -900,34 +956,34 @@ async function updateEmployee(req, res, next) {
         await pool.query(`
           UPDATE staff_users 
           SET full_name = ?, phone_number = ?, email = ?, role = ?, designation = ?, department = ?, team_id = ?, branch_location = ?, permissions = ?, managed_teams = ?,
-              working_hours = ?, personal_email = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
+              working_hours = ?, personal_email = ?, personal_phone = ?, dob = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
               acting_delegate_id = ?, acting_delegate_name = ?, acting_delegate_until = ?
           WHERE id = ?
-        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, permJson, managedTeamsJson, cleanWorkingHours, cleanPersonalEmail, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
+        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, permJson, managedTeamsJson, cleanWorkingHours, cleanPersonalEmail, cleanPersonalPhone, cleanDob, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
       } else if (hasPermUpdate) {
         await pool.query(`
           UPDATE staff_users 
           SET full_name = ?, phone_number = ?, email = ?, role = ?, designation = ?, department = ?, team_id = ?, branch_location = ?, permissions = ?,
-              working_hours = ?, personal_email = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
+              working_hours = ?, personal_email = ?, personal_phone = ?, dob = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
               acting_delegate_id = ?, acting_delegate_name = ?, acting_delegate_until = ?
           WHERE id = ?
-        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, permJson, cleanWorkingHours, cleanPersonalEmail, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
+        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, permJson, cleanWorkingHours, cleanPersonalEmail, cleanPersonalPhone, cleanDob, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
       } else if (hasManagedTeamsUpdate) {
         await pool.query(`
           UPDATE staff_users 
           SET full_name = ?, phone_number = ?, email = ?, role = ?, designation = ?, department = ?, team_id = ?, branch_location = ?, managed_teams = ?,
-              working_hours = ?, personal_email = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
+              working_hours = ?, personal_email = ?, personal_phone = ?, dob = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
               acting_delegate_id = ?, acting_delegate_name = ?, acting_delegate_until = ?
           WHERE id = ?
-        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, managedTeamsJson, cleanWorkingHours, cleanPersonalEmail, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
+        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, managedTeamsJson, cleanWorkingHours, cleanPersonalEmail, cleanPersonalPhone, cleanDob, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
       } else {
         await pool.query(`
           UPDATE staff_users 
           SET full_name = ?, phone_number = ?, email = ?, role = ?, designation = ?, department = ?, team_id = ?, branch_location = ?,
-              working_hours = ?, personal_email = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
+              working_hours = ?, personal_email = ?, personal_phone = ?, dob = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
               acting_delegate_id = ?, acting_delegate_name = ?, acting_delegate_until = ?
           WHERE id = ?
-        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, cleanWorkingHours, cleanPersonalEmail, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
+        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, cleanWorkingHours, cleanPersonalEmail, cleanPersonalPhone, cleanDob, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
       }
     } catch (err) {
       console.warn('updateEmployee primary UPDATE failed, falling back:', err.message);
@@ -1022,6 +1078,8 @@ async function updateEmployee(req, res, next) {
         designation: updated.designation || cleanDesignation,
         department: updated.department || cleanDepartment || null,
         branch: updated.branch || cleanBranch,
+        dob: formatDateYmd(updated.dob || cleanDob),
+        personalPhone: updated.personal_phone || cleanPersonalPhone || null,
         permissions: parseJsonSafe(updated.permissions, permArray || []),
         managedTeams: parseJsonSafe(updated.managedTeams, cleanManagedTeams !== undefined ? cleanManagedTeams : parseJsonSafe(currentEmp.managed_teams, [])),
         teamId: updated.teamId ? String(updated.teamId) : (finalTeamId ? String(finalTeamId) : null),
