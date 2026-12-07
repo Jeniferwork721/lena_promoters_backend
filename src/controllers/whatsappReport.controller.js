@@ -208,17 +208,14 @@ async function getGroups(req, res, next) {
 }
 
 /**
- * 2. POST /whatsapp/groups (MD only)
+ * 2. POST /whatsapp/groups (Employee creates own; MD may specify employeeId)
  */
 async function createGroup(req, res, next) {
   try {
     await ensureWhatsAppTables();
-    if (!isMDUser(req.staff)) {
-      return errResp(res, 403, 'Only MD can assign WhatsApp groups.');
-    }
-
+    const md = isMDUser(req.staff);
     const { employeeId, name, cugNumber = '' } = req.body || {};
-    const empId = await resolveEmployeeId(employeeId);
+    const empId = md && employeeId ? await resolveEmployeeId(employeeId) : String(req.staff.id);
     if (!empId) return errResp(res, 400, 'employeeId is required.');
 
     const validationErr = validateGroupFields({ name, cugNumber }, true);
@@ -232,7 +229,7 @@ async function createGroup(req, res, next) {
       [empId, cleanName]
     );
     if (dup.length > 0) {
-      return errResp(res, 409, 'This employee already has a group with this name');
+      return errResp(res, 409, 'This employee already has a group with this name.');
     }
 
     const id = genId('wg_');
@@ -250,14 +247,12 @@ async function createGroup(req, res, next) {
 }
 
 /**
- * 3. PATCH /whatsapp/groups/:id (MD only)
+ * 3. PATCH /whatsapp/groups/:id (Employee own groups, or MD)
  */
 async function updateGroup(req, res, next) {
   try {
     await ensureWhatsAppTables();
-    if (!isMDUser(req.staff)) {
-      return errResp(res, 403, 'Only MD can update WhatsApp groups.');
-    }
+    const md = isMDUser(req.staff);
 
     const { id } = req.params;
     const [existingRows] = await pool.query('SELECT * FROM whatsapp_groups WHERE id = ? LIMIT 1', [id]);
@@ -265,6 +260,10 @@ async function updateGroup(req, res, next) {
       return errResp(res, 404, 'WhatsApp group not found.');
     }
     const cur = existingRows[0];
+
+    if (!md && String(cur.employee_id) !== String(req.staff.id)) {
+      return errResp(res, 403, 'You can only update your own WhatsApp groups.');
+    }
 
     const { name, cugNumber, status } = req.body || {};
     const validationErr = validateGroupFields({ name, cugNumber }, false);
@@ -329,28 +328,68 @@ async function getReports(req, res, next) {
 
     const [reports] = await pool.query(reportQuery, reportParams);
     const reportIds = reports.map((r) => r.id);
+    const empIds = Array.from(new Set(reports.map((r) => String(r.employee_id)).filter(Boolean)));
+
+    let empNameMap = {};
+    if (empIds.length > 0) {
+      const [staffRows] = await pool.query(
+        `SELECT id, full_name FROM staff_users WHERE CAST(id AS CHAR) IN (${empIds.map(() => '?').join(',')})`,
+        empIds
+      );
+      staffRows.forEach((s) => {
+        empNameMap[String(s.id)] = s.full_name || '';
+      });
+    }
 
     let linesByReport = {};
+    let revisionsByReport = {};
     if (reportIds.length > 0) {
+      const ph = reportIds.map(() => '?').join(',');
       const [lines] = await pool.query(
-        `SELECT * FROM whatsapp_group_daily WHERE report_id IN (${reportIds.map(() => '?').join(',')})`,
+        `SELECT * FROM whatsapp_group_daily WHERE report_id IN (${ph})`,
         reportIds
       );
       lines.forEach((l) => {
         if (!linesByReport[l.report_id]) linesByReport[l.report_id] = [];
         linesByReport[l.report_id].push(formatLine(l));
       });
+
+      const [revs] = await pool.query(
+        `SELECT r.*, l.report_id, l.group_id
+         FROM whatsapp_group_daily_revisions r
+         INNER JOIN whatsapp_group_daily l ON r.line_id = l.id
+         WHERE l.report_id IN (${ph})
+         ORDER BY r.changed_at ASC`,
+        reportIds
+      );
+      revs.forEach((rv) => {
+        if (!revisionsByReport[rv.report_id]) revisionsByReport[rv.report_id] = [];
+        revisionsByReport[rv.report_id].push({
+          report_id: String(rv.report_id),
+          group_id: String(rv.group_id),
+          at: rv.changed_at ? new Date(rv.changed_at).toISOString() : '',
+          by: String(rv.changed_by),
+          before: {
+            currentMembers: Number(rv.current_members || 0),
+            membersAdded: Number(rv.members_added || 0),
+            membersLeft: Number(rv.members_left || 0),
+            totalContactsSaved: Number(rv.total_contacts_saved || 0),
+            newContactsSaved: Number(rv.new_contacts_saved || 0),
+          },
+        });
+      });
     }
 
     const data = reports.map((r) => ({
       id: String(r.id),
       employeeId: String(r.employee_id),
-      employeeName: '',
+      employeeName: empNameMap[String(r.employee_id)] || '',
       date: toYmd(r.report_date),
       remarks: r.remarks || '',
       submittedAt: r.submitted_at ? new Date(r.submitted_at).toISOString() : '',
       updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : '',
       lines: linesByReport[r.id] || [],
+      revisions: revisionsByReport[r.id] || [],
     }));
 
     // Baseline: for every group in scope, latest line dated before `from`
@@ -495,22 +534,31 @@ async function upsertReport(req, res, next) {
       );
       if (existingLine.length > 0) {
         const old = existingLine[0];
-        await pool.query(
-          `INSERT INTO whatsapp_group_daily_revisions (
-            id, line_id, current_members, members_added, members_left, total_contacts_saved, new_contacts_saved, changed_by, changed_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          [
-            genId('wgdr_'),
-            old.id,
-            old.current_members,
-            old.members_added,
-            old.members_left,
-            old.total_contacts_saved,
-            old.new_contacts_saved,
-            empId,
-            now,
-          ]
-        );
+        const numbersChanged =
+          Number(old.current_members) !== line.currentMembers ||
+          Number(old.members_added) !== line.membersAdded ||
+          Number(old.members_left) !== line.membersLeft ||
+          Number(old.total_contacts_saved) !== line.totalContactsSaved ||
+          Number(old.new_contacts_saved) !== line.newContactsSaved;
+
+        if (numbersChanged) {
+          await pool.query(
+            `INSERT INTO whatsapp_group_daily_revisions (
+              id, line_id, current_members, members_added, members_left, total_contacts_saved, new_contacts_saved, changed_by, changed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              genId('wgdr_'),
+              old.id,
+              old.current_members,
+              old.members_added,
+              old.members_left,
+              old.total_contacts_saved,
+              old.new_contacts_saved,
+              empId,
+              now,
+            ]
+          );
+        }
         await pool.query(
           `UPDATE whatsapp_group_daily
            SET report_id = ?, current_members = ?, members_added = ?, members_left = ?, total_contacts_saved = ?, new_contacts_saved = ?
@@ -549,6 +597,15 @@ async function upsertReport(req, res, next) {
 
     const [savedReportRows] = await pool.query('SELECT * FROM whatsapp_daily_reports WHERE id = ? LIMIT 1', [reportId]);
     const [savedLines] = await pool.query('SELECT * FROM whatsapp_group_daily WHERE report_id = ?', [reportId]);
+    const [savedRevs] = await pool.query(
+      `SELECT rv.*, l.report_id, l.group_id
+       FROM whatsapp_group_daily_revisions rv
+       INNER JOIN whatsapp_group_daily l ON rv.line_id = l.id
+       WHERE l.report_id = ?
+       ORDER BY rv.changed_at ASC`,
+      [reportId]
+    );
+    const [empNameRows] = await pool.query('SELECT full_name FROM staff_users WHERE id = ? LIMIT 1', [empId]);
     const r = savedReportRows[0];
 
     return res.status(200).json({
@@ -556,12 +613,25 @@ async function upsertReport(req, res, next) {
       data: {
         id: String(r.id),
         employeeId: String(r.employee_id),
-        employeeName: '',
+        employeeName: empNameRows[0]?.full_name || '',
         date: toYmd(r.report_date),
         remarks: r.remarks || '',
         submittedAt: r.submitted_at ? new Date(r.submitted_at).toISOString() : '',
         updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : '',
         lines: savedLines.map(formatLine),
+        revisions: savedRevs.map((rv) => ({
+          report_id: String(rv.report_id),
+          group_id: String(rv.group_id),
+          at: rv.changed_at ? new Date(rv.changed_at).toISOString() : '',
+          by: String(rv.changed_by),
+          before: {
+            currentMembers: Number(rv.current_members || 0),
+            membersAdded: Number(rv.members_added || 0),
+            membersLeft: Number(rv.members_left || 0),
+            totalContactsSaved: Number(rv.total_contacts_saved || 0),
+            newContactsSaved: Number(rv.new_contacts_saved || 0),
+          },
+        })),
       },
     });
   } catch (err) {
