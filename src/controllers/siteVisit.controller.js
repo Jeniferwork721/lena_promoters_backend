@@ -162,9 +162,20 @@ async function getVisitViewerContext(reqStaff) {
   const roleUpper = String(role).toUpperCase();
   const desigLower = String(designation).toLowerCase();
 
+  const isRegViewer =
+    roleUpper === 'REGISTRATION_OFFICER' ||
+    desigLower.startsWith('document writer') ||
+    perms.includes('registration_manage') ||
+    perms.includes('registration_view') ||
+    perms.includes('registration_start') ||
+    perms.includes('registration_edit') ||
+    perms.includes('registration_status') ||
+    perms.includes('registration_complete');
+
   const isAllViewer =
     bookingAuth ||
     loanAuth ||
+    isRegViewer ||
     ['HR', 'HR_MANAGER'].includes(roleUpper) ||
     perms.includes('reports_all') ||
     perms.includes('all_branches') ||
@@ -667,4 +678,9 @@ module.exports = {
   replaceSiteVisit,
   getVisitsByPhone,
   updateSiteVisit,
+  ensureCrmSiteVisitsTable,
+  findCrmVisitByIdOrClientId,
+  formatCrmVisitRow,
+  getVisitViewerContext,
+  canAccessVisit,
 };
