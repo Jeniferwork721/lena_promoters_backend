@@ -1,4 +1,26 @@
 
+function formatDateYmd(val) {
+  if (!val) return null;
+  if (val instanceof Date) {
+    if (Number.isNaN(val.getTime())) return null;
+    const y = val.getFullYear();
+    const m = String(val.getMonth() + 1).padStart(2, '0');
+    const d = String(val.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  const s = String(val).trim();
+  const iso = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (iso) return iso[1];
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime())) {
+    const y = parsed.getFullYear();
+    const m = String(parsed.getMonth() + 1).padStart(2, '0');
+    const d = String(parsed.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  return null;
+}
+
 function parseJsonSafe(val, defaultVal = null) {
   if (!val) return defaultVal;
   if (typeof val === 'object') return val;
@@ -242,7 +264,7 @@ async function loginWithPassword(req, res, next) {
         isVerifiedEmployee: Boolean(staff.is_verified_employee),
         profileCompleted: Boolean(staff.is_profile_completed),
         verifiedEmployee: Boolean(staff.is_verified_employee),
-        dob: staff.dob,
+        dob: formatDateYmd(staff.dob),
         personalPhone: staff.personal_phone,
         personalEmail: staff.personal_email || null,
         workingHours: staff.working_hours || '09:00 AM - 06:00 PM',
@@ -899,7 +921,7 @@ async function getProfile(req, res, next) {
         isVerifiedEmployee: Boolean(staff.is_verified_employee),
         profileCompleted: Boolean(staff.is_profile_completed),
         verifiedEmployee: Boolean(staff.is_verified_employee),
-        dob: staff.dob,
+        dob: formatDateYmd(staff.dob),
         personalPhone: staff.personal_phone,
         personalEmail: staff.personal_email || null,
         workingHours: staff.working_hours || '09:00 AM - 06:00 PM',
@@ -1838,7 +1860,7 @@ async function updateStaffProfile(req, res, next) {
         isVerifiedEmployee: Boolean(updated.is_verified_employee),
         profileCompleted: Boolean(updated.is_profile_completed),
         verifiedEmployee: Boolean(updated.is_verified_employee),
-        dob: updated.dob,
+        dob: formatDateYmd(updated.dob),
         personalPhone: updated.personal_phone,
         personalEmail: updated.personal_email || null,
         workingHours: updated.working_hours || '09:00 AM - 06:00 PM',
@@ -1916,7 +1938,7 @@ async function getMe(req, res, next) {
       isVerifiedEmployee: Boolean(staff.is_verified_employee),
       profileCompleted: Boolean(staff.is_profile_completed),
       verifiedEmployee: Boolean(staff.is_verified_employee),
-      dob: staff.dob,
+      dob: formatDateYmd(staff.dob),
       personalPhone: staff.personal_phone,
       personalEmail: staff.personal_email || null,
       workingHours: staff.working_hours || '09:00 AM - 06:00 PM',
