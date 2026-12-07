@@ -45,8 +45,8 @@ async function issueTokens(user, userType = 'STAFF') {
         userType: 'CUSTOMER',
       };
 
-  const token = jwt.sign(accessPayload, JWT_SECRET, { expiresIn: '1h' });
-  const refreshDays = isStaff ? 30 : 90;
+  const token = jwt.sign(accessPayload, JWT_SECRET, { expiresIn: '7d' });
+  const refreshDays = 365;
   const refreshToken = jwt.sign(
     {
       id: user.id,
@@ -1309,19 +1309,40 @@ async function refreshAccessToken(req, res, next) {
       user = customers[0];
     }
 
-    // 3. Token Rotation: Delete old refresh token to prevent replay
-    await pool.query('DELETE FROM refresh_tokens WHERE id = ?', [tokenRecord.id]);
+    // 3. Sliding expiration: keep the active refresh token valid (prevents race/network-drop logouts)
+    // and extend its expiry by 365 days on every use until explicit logout.
+    const nextExpiresAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000);
+    await pool.query('UPDATE refresh_tokens SET expires_at = ? WHERE id = ?', [nextExpiresAt, tokenRecord.id]);
 
-    // 4. Issue fresh pair of access and refresh tokens
-    const newTokens = await issueTokens(user, tokenRecord.user_type);
+    // 4. Issue fresh access token while preserving the active refresh token
+    const isStaff = tokenRecord.user_type === 'STAFF';
+    const accessPayload = isStaff
+      ? {
+          id: user.id,
+          employeeId: user.employee_id,
+          fullName: user.full_name,
+          role: user.role,
+          designation: user.designation || '',
+          department: user.department || '',
+          branch: user.branch_location,
+          permissions: typeof user.permissions === 'string' ? JSON.parse(user.permissions || '[]') : (user.permissions || []),
+        }
+      : {
+          id: user.id,
+          fullName: user.full_name,
+          phone: user.phone_number,
+          role: 'CUSTOMER',
+          userType: 'CUSTOMER',
+        };
+    const newAccessToken = jwt.sign(accessPayload, JWT_SECRET, { expiresIn: '7d' });
 
-    console.log(`🔄 [Token Refresh] Refreshed tokens for ${tokenRecord.user_type} (ID: ${user.id})`);
+    console.log(`🔄 [Token Refresh] Refreshed access token for ${tokenRecord.user_type} (ID: ${user.id})`);
 
     return res.status(200).json({
       success: true,
       message: 'Access token refreshed successfully',
-      token: newTokens.token,
-      refreshToken: newTokens.refreshToken,
+      token: newAccessToken,
+      refreshToken,
     });
   } catch (err) {
     next(err);
