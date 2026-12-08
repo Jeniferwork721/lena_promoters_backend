@@ -1,0 +1,372 @@
+const { pool } = require('../config/db');
+const { getManagedTeamIds } = require('../utils/teamScope');
+
+let tableEnsured = false;
+
+async function ensureAttendanceTable() {
+  if (tableEnsured) return;
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS staff_attendance (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      staff_id INT NOT NULL,
+      employee_id VARCHAR(64) NULL,
+      staff_name VARCHAR(150) NOT NULL,
+      branch_location VARCHAR(120) NULL,
+      attendance_date DATE NOT NULL,
+      check_in_at DATETIME NULL,
+      check_in_photo_url TEXT NULL,
+      check_in_lat DECIMAL(10, 7) NULL,
+      check_in_lng DECIMAL(10, 7) NULL,
+      check_in_address VARCHAR(255) NULL,
+      check_out_at DATETIME NULL,
+      check_out_photo_url TEXT NULL,
+      check_out_lat DECIMAL(10, 7) NULL,
+      check_out_lng DECIMAL(10, 7) NULL,
+      check_out_address VARCHAR(255) NULL,
+      working_minutes INT NULL,
+      notes VARCHAR(300) NULL,
+      status ENUM('PRESENT', 'CHECKED_OUT') NOT NULL DEFAULT 'PRESENT',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      UNIQUE KEY uq_staff_att_date (staff_id, attendance_date),
+      INDEX idx_att_date (attendance_date),
+      INDEX idx_att_branch (branch_location)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+  tableEnsured = true;
+}
+
+function todayIstYmd() {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
+function formatYmd(val) {
+  if (!val) return '';
+  if (val instanceof Date) {
+    const y = val.getFullYear();
+    const m = String(val.getMonth() + 1).padStart(2, '0');
+    const d = String(val.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+  const s = String(val).trim();
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : s;
+}
+
+function formatAttendance(r) {
+  if (!r) return null;
+  return {
+    id: r.id,
+    staffId: r.staff_id,
+    employeeId: r.employee_id || '',
+    staffName: r.staff_name || '',
+    branch: r.branch_location || '',
+    date: formatYmd(r.attendance_date),
+    checkInAt: r.check_in_at ? new Date(r.check_in_at).toISOString() : null,
+    checkInPhotoUrl: r.check_in_photo_url || '',
+    checkInLat: r.check_in_lat != null ? Number(r.check_in_lat) : null,
+    checkInLng: r.check_in_lng != null ? Number(r.check_in_lng) : null,
+    checkInAddress: r.check_in_address || '',
+    checkOutAt: r.check_out_at ? new Date(r.check_out_at).toISOString() : null,
+    checkOutPhotoUrl: r.check_out_photo_url || '',
+    checkOutLat: r.check_out_lat != null ? Number(r.check_out_lat) : null,
+    checkOutLng: r.check_out_lng != null ? Number(r.check_out_lng) : null,
+    checkOutAddress: r.check_out_address || '',
+    workingMinutes: r.working_minutes != null ? Number(r.working_minutes) : null,
+    notes: r.notes || '',
+    status: r.status || 'PRESENT',
+  };
+}
+
+function parsePerms(p) {
+  if (Array.isArray(p)) return p;
+  if (typeof p === 'string') {
+    try { return JSON.parse(p || '[]'); } catch (_) { return []; }
+  }
+  return [];
+}
+
+/**
+ * GET /api/v1/attendance/today
+ */
+async function getTodayAttendance(req, res, next) {
+  try {
+    await ensureAttendanceTable();
+    const staffId = req.staff?.id;
+    const today = todayIstYmd();
+    const [rows] = await pool.query(
+      'SELECT * FROM staff_attendance WHERE staff_id = ? AND attendance_date = ? LIMIT 1',
+      [staffId, today]
+    );
+    return res.status(200).json({
+      success: true,
+      date: today,
+      data: rows.length > 0 ? formatAttendance(rows[0]) : null,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /api/v1/attendance/check-in
+ */
+async function checkIn(req, res, next) {
+  try {
+    await ensureAttendanceTable();
+    const staffId = req.staff?.id;
+    if (!staffId || staffId === 'admin-api') {
+      return res.status(401).json({ success: false, message: 'Staff authentication required.' });
+    }
+
+    const { latitude, longitude, address = '', notes = '', isMocked } = req.body || {};
+    if (isMocked === true || isMocked === 'true') {
+      return res.status(400).json({
+        success: false,
+        message: 'Mock/Fake GPS location is not allowed for attendance.',
+      });
+    }
+
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      return res.status(400).json({ success: false, message: 'Valid GPS latitude and longitude are required.' });
+    }
+
+    const file = req.file;
+    if (!file) {
+      return res.status(400).json({ success: false, message: 'Blink-captured selfie photo is required.' });
+    }
+
+    const baseUrl = process.env.BASE_URL || `${req.protocol}://${req.get('host')}`;
+    const photoUrl = `${baseUrl}/uploads/attendance/${file.filename}`;
+    const today = todayIstYmd();
+
+    const [existing] = await pool.query(
+      'SELECT * FROM staff_attendance WHERE staff_id = ? AND attendance_date = ? LIMIT 1',
+      [staffId, today]
+    );
+    if (existing.length > 0 && existing[0].check_in_at) {
+      return res.status(409).json({
+        success: false,
+        message: 'You have already checked in today.',
+        data: formatAttendance(existing[0]),
+      });
+    }
+
+    const [staffRows] = await pool.query(
+      'SELECT id, employee_id, full_name, branch_location FROM staff_users WHERE id = ? LIMIT 1',
+      [staffId]
+    );
+    const staff = staffRows[0] || {};
+    const staffName = staff.full_name || req.staff.fullName || 'Staff';
+    const employeeId = staff.employee_id || req.staff.employeeId || '';
+    const branch = staff.branch_location || req.staff.branch || '';
+
+    const [ins] = await pool.query(
+      `INSERT INTO staff_attendance (
+        staff_id, employee_id, staff_name, branch_location, attendance_date,
+        check_in_at, check_in_photo_url, check_in_lat, check_in_lng, check_in_address,
+        notes, status
+      ) VALUES (?, ?, ?, ?, ?, NOW(), ?, ?, ?, ?, ?, 'PRESENT')`,
+      [
+        staffId,
+        employeeId,
+        staffName,
+        branch,
+        today,
+        photoUrl,
+        lat,
+        lng,
+        String(address || '').trim().slice(0, 255) || null,
+        String(notes || '').trim().slice(0, 300) || null,
+      ]
+    );
+
+    const [created] = await pool.query('SELECT * FROM staff_attendance WHERE id = ? LIMIT 1', [ins.insertId]);
+    return res.status(201).json({
+      success: true,
+      message: 'Check-in marked successfully!',
+      data: formatAttendance(created[0]),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /api/v1/attendance/check-out
+ */
+async function checkOut(req, res, next) {
+  try {
+    await ensureAttendanceTable();
+    const staffId = req.staff?.id;
+    if (!staffId || staffId === 'admin-api') {
+      return res.status(401).json({ success: false, message: 'Staff authentication required.' });
+    }
+
+    const { latitude, longitude, address = '', notes = '', isMocked } = req.body || {};
+    if (isMocked === true || isMocked === 'true') {
+      return res.status(400).json({
+        success: false,
+        message: 'Mock/Fake GPS location is not allowed for attendance.',
+      });
+    }
+
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      return res.status(400).json({ success: false, message: 'Valid GPS latitude and longitude are required.' });
+    }
+
+    const file = req.file;
+    if (!file) {
+      return res.status(400).json({ success: false, message: 'Blink-captured selfie photo is required.' });
+    }
+
+    const today = todayIstYmd();
+    const [existing] = await pool.query(
+      'SELECT * FROM staff_attendance WHERE staff_id = ? AND attendance_date = ? LIMIT 1',
+      [staffId, today]
+    );
+    if (existing.length === 0 || !existing[0].check_in_at) {
+      return res.status(400).json({ success: false, message: 'Please check in first before checking out.' });
+    }
+    if (existing[0].check_out_at) {
+      return res.status(409).json({
+        success: false,
+        message: 'You have already checked out today.',
+        data: formatAttendance(existing[0]),
+      });
+    }
+
+    const baseUrl = process.env.BASE_URL || `${req.protocol}://${req.get('host')}`;
+    const photoUrl = `${baseUrl}/uploads/attendance/${file.filename}`;
+
+    await pool.query(
+      `UPDATE staff_attendance
+       SET check_out_at = NOW(),
+           check_out_photo_url = ?,
+           check_out_lat = ?,
+           check_out_lng = ?,
+           check_out_address = ?,
+           working_minutes = TIMESTAMPDIFF(MINUTE, check_in_at, NOW()),
+           notes = COALESCE(NULLIF(?, ''), notes),
+           status = 'CHECKED_OUT'
+       WHERE id = ?`,
+      [
+        photoUrl,
+        lat,
+        lng,
+        String(address || '').trim().slice(0, 255) || null,
+        String(notes || '').trim().slice(0, 300),
+        existing[0].id,
+      ]
+    );
+
+    const [updated] = await pool.query('SELECT * FROM staff_attendance WHERE id = ? LIMIT 1', [existing[0].id]);
+    return res.status(200).json({
+      success: true,
+      message: 'Check-out marked successfully!',
+      data: formatAttendance(updated[0]),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * GET /api/v1/attendance
+ * Staff sees own; Lead sees team; MD/HR/GM see all.
+ */
+async function getAttendanceList(req, res, next) {
+  try {
+    await ensureAttendanceTable();
+    const callerId = req.staff?.id;
+    const roleUpper = String(req.staff?.role || '').toUpperCase();
+    const perms = parsePerms(req.staff?.permissions);
+
+    const isAllViewer =
+      callerId === 'admin-api' ||
+      ['MD', 'ADMIN', 'SUPER_ADMIN', 'HR', 'GENERAL_MANAGER', 'IT_HEAD', 'SALES_HEAD'].includes(roleUpper) ||
+      perms.includes('*') ||
+      perms.includes('reports_all') ||
+      perms.includes('attendance_manage');
+
+    const { date, from, to, branch, staffId, mineOnly, limit = '100' } = req.query;
+    const where = [];
+    const params = [];
+
+    if (mineOnly === 'true' || !isAllViewer) {
+      if (!isAllViewer && callerId) {
+        const managedTeamIds = await getManagedTeamIds(callerId);
+        const isLead = ['LEAD', 'TEAM_LEAD'].includes(roleUpper) || perms.includes('reports_own_team') || managedTeamIds.length > 0;
+        if (isLead && mineOnly !== 'true') {
+          if (managedTeamIds.length > 0) {
+            where.push('(a.staff_id = ? OR s.team_id IN (?))');
+            params.push(callerId, managedTeamIds);
+          } else {
+            where.push('(a.staff_id = ? OR s.team_id IN (SELECT id FROM teams WHERE lead_id = ?))');
+            params.push(callerId, callerId);
+          }
+        } else {
+          where.push('a.staff_id = ?');
+          params.push(callerId);
+        }
+      } else {
+        where.push('a.staff_id = ?');
+        params.push(callerId);
+      }
+    }
+
+    if (staffId && isAllViewer) {
+      where.push('a.staff_id = ?');
+      params.push(staffId);
+    }
+    if (branch && branch !== 'ALL') {
+      where.push('a.branch_location = ?');
+      params.push(branch);
+    }
+    if (date) {
+      where.push('a.attendance_date = ?');
+      params.push(date);
+    } else if (from && to) {
+      where.push('a.attendance_date BETWEEN ? AND ?');
+      params.push(from, to);
+    } else if (from) {
+      where.push('a.attendance_date >= ?');
+      params.push(from);
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const maxRows = Math.min(500, Math.max(1, parseInt(limit, 10) || 100));
+
+    const [rows] = await pool.query(
+      `SELECT a.* FROM staff_attendance a
+       LEFT JOIN staff_users s ON a.staff_id = s.id
+       ${whereSql}
+       ORDER BY a.attendance_date DESC, a.check_in_at DESC
+       LIMIT ?`,
+      [...params, maxRows]
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: rows.map(formatAttendance),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = {
+  getTodayAttendance,
+  checkIn,
+  checkOut,
+  getAttendanceList,
+};

@@ -8,8 +8,9 @@ const receiptDir = path.join(uploadBaseDir, 'receipts');
 const propertyDir = path.join(uploadBaseDir, 'properties');
 const postDir = path.join(uploadBaseDir, 'posts');
 const resumeDir = path.join(uploadBaseDir, 'resumes');
+const attendanceDir = path.join(uploadBaseDir, 'attendance');
 
-[uploadBaseDir, receiptDir, propertyDir, postDir, resumeDir].forEach(dir => {
+[uploadBaseDir, receiptDir, propertyDir, postDir, resumeDir, attendanceDir].forEach(dir => {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
   }
@@ -33,7 +34,9 @@ const ALLOWED_MIMES = [
 // Configure disk storage
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
-    if (file.fieldname === 'resume' || req.path.includes('/resume')) {
+    if (file.fieldname === 'attendance' || req.baseUrl?.includes('attendance') || req.originalUrl?.includes('attendance')) {
+      cb(null, attendanceDir);
+    } else if (file.fieldname === 'resume' || req.path.includes('/resume')) {
       cb(null, resumeDir);
     } else if (file.fieldname === 'receipt' || req.path.includes('/receipt')) {
       cb(null, receiptDir);
