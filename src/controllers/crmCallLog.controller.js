@@ -493,9 +493,9 @@ async function getCallLogs(req, res, next) {
         }
       }
       const [sRows] = await pool.query(
-        `SELECT DISTINCT cl.staff_id as id, COALESCE(s.full_name, cl.staff_name) as name, COALESCE(s.employee_id, cl.employee_id) as employeeId
+        `SELECT DISTINCT cl.staff_id as id, s.full_name as name, s.employee_id as employeeId
          FROM staff_call_logs cl
-         LEFT JOIN staff_users s ON cl.staff_id = s.id
+         INNER JOIN staff_users s ON cl.staff_id = s.id AND s.is_active = 1
          ${staffFilterWhere}
          ORDER BY name ASC`,
         staffFilterParams
