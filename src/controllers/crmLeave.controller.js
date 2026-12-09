@@ -47,11 +47,46 @@ function formatDateToYmd(d) {
   return s;
 }
 
+function resolveLeaveTeamType(staff = {}) {
+  const explicit = String(staff.leave_team_type || staff.leaveTeamType || '').trim().toUpperCase();
+  if (explicit === 'SALES' || explicit === 'NON_SALES') return explicit;
+  const roleUp = String(staff.role || '').trim().toUpperCase();
+  const desig = String(staff.designation || '').trim().toLowerCase();
+  if (roleUp === 'NON_SALES' || roleUp === 'DOC_HEAD' || roleUp === 'DOCUMENTATION_HEAD' || roleUp === 'HR') {
+    return 'NON_SALES';
+  }
+  if (desig.includes('doc head') || desig.includes('documentation') || desig.includes('accountant') || desig.includes('designer') || desig.includes('editor') || desig.includes('developer') || desig.includes('it head')) {
+    return 'NON_SALES';
+  }
+  return 'SALES';
+}
+
+let leaveTeamColEnsured = false;
+async function ensureLeaveTeamTypeColumn() {
+  if (leaveTeamColEnsured) return;
+  try {
+    const [c1] = await pool.query("SHOW COLUMNS FROM `leave_applications` LIKE 'leave_team_type'");
+    if (c1.length === 0) {
+      await pool.query("ALTER TABLE `leave_applications` ADD COLUMN `leave_team_type` VARCHAR(20) NULL AFTER `department`");
+    }
+    const [c2] = await pool.query("SHOW COLUMNS FROM `staff_users` LIKE 'leave_team_type'");
+    if (c2.length === 0) {
+      await pool.query("ALTER TABLE `staff_users` ADD COLUMN `leave_team_type` VARCHAR(20) NULL");
+    }
+    leaveTeamColEnsured = true;
+  } catch (_) {}
+}
+
 /**
  * Normalizes leave application row to guarantee both camelCase and snake_case properties
  */
 function formatLeaveRow(la) {
   if (!la) return null;
+  const leaveTeamType = resolveLeaveTeamType({
+    leave_team_type: la.leave_team_type || la.staff_leave_team_type,
+    role: la.staff_role || la.role,
+    designation: la.designation,
+  });
   const appDate = formatDateToYmd(la.application_date);
   const fromDate = formatDateToYmd(la.period_from);
   const toDate = formatDateToYmd(la.period_to);
@@ -75,6 +110,8 @@ function formatLeaveRow(la) {
     employee_name: la.employee_name,
     designation: la.designation || '',
     department: la.department || '',
+    leaveTeamType,
+    leave_team_type: leaveTeamType,
     applicationDate: appDate,
     application_date: appDate,
     leaveFor: la.leave_for,
@@ -345,6 +382,7 @@ async function getLeaveQuota(req, res, next) {
  */
 async function applyLeave(req, res, next) {
   try {
+    await ensureLeaveTeamTypeColumn();
     const callerId = req.staff?.id;
     if (!callerId) {
       return res.status(401).json({ success: false, message: 'Authentication required' });
@@ -352,8 +390,8 @@ async function applyLeave(req, res, next) {
 
     // Get fresh employee details and team info
     const [staffRows] = await pool.query(
-      `SELECT s.id, s.employee_id as employeeCode, s.full_name as name, s.designation, s.department, s.team_id,
-              t.lead_id, t.name as teamName
+      `SELECT s.id, s.employee_id as employeeCode, s.full_name as name, s.role, s.designation, s.department, s.team_id,
+              s.leave_team_type, s.branch_location as branch, t.lead_id, t.name as teamName
        FROM staff_users s
        LEFT JOIN teams t ON s.team_id = t.id
        WHERE s.id = ?`,
@@ -459,20 +497,25 @@ async function applyLeave(req, res, next) {
 
     const finalSign = signature || req.body.employeeSignature || staff.name || null;
 
-    // Determine 4-tier approval starting stage
-    // TL (Stage 1) -> Sales Head (Stage 2) -> GM (Stage 3) -> HR (Stage 4)
+    // Determine approval starting stage based on Sales vs Non-Sales team:
+    // Sales Team:     TL -> Sales Head -> Doc Head -> GM -> HR
+    // Non-Sales Team: Doc Head -> GM -> HR
     let tlId = staff.lead_id ? Number(staff.lead_id) : null;
-    const branchName = staff.branch || staff.branch_location || req.staff?.branch || 'Main Branch';
-    const isHeadOffice = branchName.toLowerCase().includes('head office');
+    const leaveTeamType = resolveLeaveTeamType({
+      leave_team_type: staff.leave_team_type,
+      role: staff.role || req.staff?.role,
+      designation: staff.designation,
+    });
+    const isSalesTeam = leaveTeamType === 'SALES';
 
-    let tlStatus = 'PENDING';
-    let salesHeadStatus = isHeadOffice ? 'PENDING' : 'SKIPPED';
-    let docHeadStatus = isHeadOffice ? 'PENDING' : 'SKIPPED';
+    let tlStatus = isSalesTeam ? 'PENDING' : 'SKIPPED';
+    let salesHeadStatus = isSalesTeam ? 'PENDING' : 'SKIPPED';
+    let docHeadStatus = 'PENDING';
     let gmStatus = 'PENDING';
     let hrStatus = 'PENDING';
-    let initialStatus = 'PENDING_TL';
+    let initialStatus = isSalesTeam ? 'PENDING_TL' : 'PENDING_DOC_HEAD';
 
-    const roleUpper = (req.staff?.role || '').toUpperCase();
+    const roleUpper = (staff.role || req.staff?.role || '').toUpperCase();
     const desigLower = (staff.designation || '').toLowerCase();
     const perms = parsePermissions(req.staff?.permissions);
 
@@ -514,40 +557,37 @@ async function applyLeave(req, res, next) {
     } else if (isSalesHead) {
       tlStatus = 'SKIPPED';
       salesHeadStatus = 'SKIPPED';
-      if (isHeadOffice) {
-        docHeadStatus = 'PENDING';
-        initialStatus = 'PENDING_DOC_HEAD';
-      } else {
-        docHeadStatus = 'SKIPPED';
-        initialStatus = 'PENDING_GM';
-      }
-    } else if (isTeamLead || !tlId || String(tlId) === String(callerId)) {
+      docHeadStatus = 'PENDING';
+      initialStatus = 'PENDING_DOC_HEAD';
+    } else if (!isSalesTeam) {
+      // Non-sales team starts directly at Doc Head -> GM -> HR
       tlStatus = 'SKIPPED';
-      if (isHeadOffice) {
-        salesHeadStatus = 'PENDING';
-        initialStatus = 'PENDING_SALES_HEAD';
-      } else {
-        salesHeadStatus = 'SKIPPED';
-        docHeadStatus = 'SKIPPED';
-        initialStatus = 'PENDING_GM';
-      }
+      salesHeadStatus = 'SKIPPED';
+      docHeadStatus = 'PENDING';
+      initialStatus = 'PENDING_DOC_HEAD';
+    } else if (isTeamLead || !tlId || String(tlId) === String(callerId)) {
+      // Sales team member with no TL or is themselves a TL starts at Sales Head -> Doc Head -> GM -> HR
+      tlStatus = 'SKIPPED';
+      salesHeadStatus = 'PENDING';
+      initialStatus = 'PENDING_SALES_HEAD';
     }
 
     const [result] = await pool.query(
       `INSERT INTO leave_applications (
-        employee_id, employee_code, employee_name, designation, department,
+        employee_id, employee_code, employee_name, designation, department, leave_team_type,
         application_date, leave_for, period_from, period_to, session_type,
         permission_hours, permission_time, number_of_days,
         already_took_leave_count, already_took_permission_count,
         reason, handover_person_id, handover_person_name, handover_work_details,
         employee_signature, tl_id, tl_status, sales_head_status, doc_head_status, gm_status, hr_status, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         callerId,
         staff.employeeCode,
         staff.name,
         staff.designation || 'Staff',
         staff.department || 'General',
+        leaveTeamType,
         applicationDate,
         leaveFor,
         periodFrom,
@@ -706,6 +746,7 @@ async function getMyLeaves(req, res, next) {
  */
 async function getLeaves(req, res, next) {
   try {
+    await ensureLeaveTeamTypeColumn();
     const callerId = req.staff?.id;
     const perms = parsePermissions(req.staff?.permissions);
     const roleUpper = (req.staff?.role || '').toUpperCase();
@@ -914,7 +955,7 @@ async function getLeaves(req, res, next) {
 
     const [rows] = await pool.query(
       `SELECT la.*, s.phone_number as employeePhone, s.email as employeeEmail,
-              s.branch_location as branch,
+              s.branch_location as branch, s.leave_team_type as staff_leave_team_type, s.role as staff_role,
               (
                 SELECT COALESCE(SUM(l2.number_of_days), 0)
                 FROM leave_applications l2
@@ -1149,7 +1190,7 @@ async function approveLeave(req, res, next) {
       });
     }
 
-    // 1. STAGE 1: Team Lead (TL) Approval
+    // 1. STAGE 1: Team Lead (TL) Approval (Sales team -> always advances to Stage 2: Sales Head)
     if (leave.status === 'PENDING_TL') {
       const isAssignedTL = leave.tl_id && String(leave.tl_id) === String(callerId);
       const isTeamManager = leave.emp_team_id && leadTeamIds.has(Number(leave.emp_team_id));
@@ -1160,47 +1201,23 @@ async function approveLeave(req, res, next) {
         });
       }
 
-      if (isHeadOffice) {
-        // Head office: advances to Stage 2 (Sales Head)
-        await pool.query(
-          `UPDATE leave_applications 
-           SET tl_status = 'APPROVED',
-               tl_approved_by = ?,
-               tl_approved_name = ?,
-               tl_comments = ?,
-               tl_action_at = ?,
-               sales_head_status = 'PENDING',
-               status = 'PENDING_SALES_HEAD'
-           WHERE id = ?`,
-          [callerId, callerName, comments || 'Verified by Team Lead', now, leaveId]
-        );
-        return res.status(200).json({
-          success: true,
-          message: 'Stage 1 verified by Team Lead. Forwarded to Sales Head (Head Office).',
-          stage: 'PENDING_SALES_HEAD',
-        });
-      } else {
-        // Other branches: skips Sales Head & Doc Head, advances directly to GM
-        await pool.query(
-          `UPDATE leave_applications 
-           SET tl_status = 'APPROVED',
-               tl_approved_by = ?,
-               tl_approved_name = ?,
-               tl_comments = ?,
-               tl_action_at = ?,
-               sales_head_status = 'SKIPPED',
-               doc_head_status = 'SKIPPED',
-               gm_status = 'PENDING',
-               status = 'PENDING_GM'
-           WHERE id = ?`,
-          [callerId, callerName, comments || 'Verified by Team Lead', now, leaveId]
-        );
-        return res.status(200).json({
-          success: true,
-          message: 'Stage 1 verified by Team Lead. Forwarded to General Manager.',
-          stage: 'PENDING_GM',
-        });
-      }
+      await pool.query(
+        `UPDATE leave_applications 
+         SET tl_status = 'APPROVED',
+             tl_approved_by = ?,
+             tl_approved_name = ?,
+             tl_comments = ?,
+             tl_action_at = ?,
+             sales_head_status = 'PENDING',
+             status = 'PENDING_SALES_HEAD'
+         WHERE id = ?`,
+        [callerId, callerName, comments || 'Verified by Team Lead', now, leaveId]
+      );
+      return res.status(200).json({
+        success: true,
+        message: 'Stage 1 verified by Team Lead. Forwarded to Sales Head.',
+        stage: 'PENDING_SALES_HEAD',
+      });
     }
 
     // 2. STAGE 2: Sales Head Approval (Head Office only)
@@ -1974,10 +1991,17 @@ async function updateFlowHierarchy(req, res, next) {
       permissions,
       role,
       designation,
+      leaveTeamType,
     } = req.body;
 
+    await ensureLeaveTeamTypeColumn();
     const updates = [];
     const updateParams = [];
+
+    if (leaveTeamType !== undefined && ['SALES', 'NON_SALES'].includes(String(leaveTeamType).toUpperCase())) {
+      updates.push('leave_team_type = ?');
+      updateParams.push(String(leaveTeamType).toUpperCase());
+    }
 
     // 1. Team / TL Reassignment
     if (teamId !== undefined || leadId !== undefined) {

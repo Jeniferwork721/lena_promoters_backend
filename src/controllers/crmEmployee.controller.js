@@ -172,6 +172,7 @@ async function getEmployees(req, res, next) {
           s.acting_delegate_id as actingDelegateId,
           s.acting_delegate_name as actingDelegateName,
           s.acting_delegate_until as actingDelegateUntil,
+          s.leave_team_type as leaveTeamType,
           s.is_active as isActive,
           s.relieving_date as relievingDate,
           s.relieving_reason as relievingReason,
@@ -217,6 +218,7 @@ async function getEmployees(req, res, next) {
           s.acting_delegate_id as actingDelegateId,
           s.acting_delegate_name as actingDelegateName,
           s.acting_delegate_until as actingDelegateUntil,
+          s.leave_team_type as leaveTeamType,
           s.is_active as isActive,
           s.relieving_date as relievingDate,
           s.relieving_reason as relievingReason,
@@ -266,6 +268,7 @@ async function getEmployees(req, res, next) {
       actingDelegateId: r.actingDelegateId || null,
       actingDelegateName: r.actingDelegateName || null,
       actingDelegateUntil: formatDateYmd(r.actingDelegateUntil),
+      leaveTeamType: r.leaveTeamType || (String(r.role || '').toUpperCase() === 'NON_SALES' ? 'NON_SALES' : 'SALES'),
       isActive: r.isActive === undefined ? true : Boolean(Number(r.isActive)),
       relievingDate: formatDateYmd(r.relievingDate),
       relievingReason: r.relievingReason || null,
@@ -488,6 +491,15 @@ async function createEmployee(req, res, next) {
     }
     const newStaffId = insertResult.insertId;
 
+    // Persist explicit Sales vs Non-Sales leave approval team type
+    const rawLeaveTeamType = String(req.body.leaveTeamType || req.body.leave_team_type || '').trim().toUpperCase();
+    const resolvedLeaveTeamType = (rawLeaveTeamType === 'SALES' || rawLeaveTeamType === 'NON_SALES')
+      ? rawLeaveTeamType
+      : (cleanRole === 'NON_SALES' ? 'NON_SALES' : 'SALES');
+    try {
+      await pool.query('UPDATE staff_users SET leave_team_type = ? WHERE id = ?', [resolvedLeaveTeamType, newStaffId]);
+    } catch (_) {}
+
     // If created as Team Lead, create or link their team
     if (isLeadCreation) {
       let finalTeamName = String(req.body.teamName || `${cleanName}'s Team`).trim();
@@ -579,6 +591,7 @@ async function getEmployeeById(req, res, next) {
           s.acting_delegate_id as actingDelegateId,
           s.acting_delegate_name as actingDelegateName,
           s.acting_delegate_until as actingDelegateUntil,
+          s.leave_team_type as leaveTeamType,
           s.is_active as isActive,
           s.relieving_date as relievingDate,
           s.relieving_reason as relievingReason,
@@ -613,6 +626,7 @@ async function getEmployeeById(req, res, next) {
           s.acting_delegate_id as actingDelegateId,
           s.acting_delegate_name as actingDelegateName,
           s.acting_delegate_until as actingDelegateUntil,
+          s.leave_team_type as leaveTeamType,
           s.is_active as isActive,
           s.relieving_date as relievingDate,
           s.relieving_reason as relievingReason,
@@ -998,6 +1012,13 @@ async function updateEmployee(req, res, next) {
             acting_delegate_id = ?, acting_delegate_name = ?, acting_delegate_until = ?
         WHERE id = ?
       `, [cleanName, cleanPhone, cleanEmail, finalRole, finalTeamId, cleanBranch, cleanWorkingHours, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
+    }
+
+    const rawLeaveTeamType = String(req.body.leaveTeamType || req.body.leave_team_type || '').trim().toUpperCase();
+    if (rawLeaveTeamType === 'SALES' || rawLeaveTeamType === 'NON_SALES') {
+      try {
+        await pool.query('UPDATE staff_users SET leave_team_type = ? WHERE id = ?', [rawLeaveTeamType, employeeId]);
+      } catch (_) {}
     }
 
     // Fetch updated record with team details

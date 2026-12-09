@@ -93,6 +93,7 @@ async function initializeDatabase() {
       { name: 'acting_delegate_id', def: "INT NULL" },
       { name: 'acting_delegate_name', def: "VARCHAR(150) NULL" },
       { name: 'acting_delegate_until', def: "DATE NULL" },
+      { name: 'leave_team_type', def: "VARCHAR(20) NULL" },
     ];
     for (const col of criticalStaffCols) {
       try {
@@ -1181,6 +1182,7 @@ async function initializeDatabase() {
         \`employee_name\` VARCHAR(150) NOT NULL,
         \`designation\` VARCHAR(150) NULL,
         \`department\` VARCHAR(100) NULL,
+        \`leave_team_type\` VARCHAR(20) NULL,
         \`application_date\` DATE NOT NULL,
         \`leave_for\` VARCHAR(50) NOT NULL,
         \`period_from\` DATE NOT NULL,
