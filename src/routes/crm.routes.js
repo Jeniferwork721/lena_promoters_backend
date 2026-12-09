@@ -109,6 +109,7 @@ router.get('/call-logs/tracking-status', crmCallLog.getTrackingStatus);
 router.post('/call-logs/enable-tracking', crmCallLog.enableTracking);
 router.post('/call-logs/sync', crmCallLog.syncCallLogs);
 router.get('/call-logs', crmCallLog.getCallLogs);
+router.get('/call-logs/employee-summary', crmCallLog.getCallLogsEmployeeSummary);
 router.patch('/call-logs/:id/mark-logged', crmCallLog.markCallLogLogged);
 router.delete('/call-logs/clear-old', requireMD, crmCallLog.clearOldCallLogs);
 

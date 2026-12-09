@@ -493,24 +493,33 @@ async function getCallLogs(req, res, next) {
 
     let staffList = [];
     if (isMD || isLead || hasManagedTeams) {
-      let staffFilterWhere = '';
-      let staffFilterParams = [];
-      if (!isMD) {
+      let sRows = [];
+      if (isMD) {
+        [sRows] = await pool.query(
+          `SELECT s.id, s.full_name as name, s.employee_id as employeeId
+           FROM staff_users s
+           WHERE s.is_active = 1
+             AND EXISTS (SELECT 1 FROM staff_call_logs cl WHERE cl.staff_id = s.id)
+           ORDER BY s.full_name ASC`
+        );
+      } else {
+        let staffFilterWhere = '';
+        let staffFilterParams = [];
         if (hasManagedTeams) {
           staffFilterWhere = 'WHERE cl.staff_id = ? OR s.team_id IN (?)';
           staffFilterParams = [callerId, managedTeamIds];
         } else {
           staffFilterWhere = `WHERE cl.staff_id = ${pool.escape(callerId)} OR s.team_id IN (SELECT id FROM teams WHERE lead_id = ${pool.escape(callerId)})`;
         }
+        [sRows] = await pool.query(
+          `SELECT DISTINCT cl.staff_id as id, s.full_name as name, s.employee_id as employeeId
+           FROM staff_call_logs cl
+           INNER JOIN staff_users s ON cl.staff_id = s.id AND s.is_active = 1
+           ${staffFilterWhere}
+           ORDER BY name ASC`,
+          staffFilterParams
+        );
       }
-      const [sRows] = await pool.query(
-        `SELECT DISTINCT cl.staff_id as id, s.full_name as name, s.employee_id as employeeId
-         FROM staff_call_logs cl
-         INNER JOIN staff_users s ON cl.staff_id = s.id AND s.is_active = 1
-         ${staffFilterWhere}
-         ORDER BY name ASC`,
-        staffFilterParams
-      );
       staffList = sRows.map((r) => ({
         id: String(r.id),
         staffId: r.employeeId || String(r.id),
@@ -654,11 +663,175 @@ async function clearOldCallLogs(req, res, next) {
   }
 }
 
+/**
+ * GET /call-logs/employee-summary (MD / Company-wide call logs oversight)
+ * Aggregates per-employee call log metrics directly in MySQL instead of downloading thousands of raw rows.
+ */
+async function getCallLogsEmployeeSummary(req, res, next) {
+  try {
+    await ensureCallLogsTable();
+    const callerId = req.staff?.id;
+    if (!callerId) {
+      return res.status(401).json({ success: false, message: 'Staff authentication required.' });
+    }
+
+    const roleUpper = (req.staff?.role || '').toUpperCase();
+    const perms = Array.isArray(req.staff?.permissions)
+      ? req.staff.permissions
+      : (typeof req.staff?.permissions === 'string' ? JSON.parse(req.staff.permissions || '[]') : []);
+    const isMD = ['ADMIN', 'SUPER_ADMIN', 'MD', 'HR'].includes(roleUpper) ||
+      perms.includes('*') ||
+      perms.includes('call_logs_all') ||
+      perms.includes('reports_all') ||
+      perms.includes('reports_employee') ||
+      (roleUpper === 'GENERAL_MANAGER' && perms.includes('call_logs'));
+
+    if (!isMD) {
+      return res.status(403).json({ success: false, message: 'Forbidden. Company-wide call log access required.' });
+    }
+
+    const { staffId, q, from, to } = req.query;
+    const where = [];
+    const params = [];
+
+    if (staffId && staffId !== 'ALL') {
+      if (staffId === 'MINE') {
+        where.push('cl.staff_id = ?');
+        params.push(callerId);
+      } else {
+        where.push('cl.staff_id = ?');
+        params.push(staffId);
+      }
+    }
+    if (from) {
+      where.push('cl.call_timestamp >= ?');
+      params.push(`${String(from).trim()} 00:00:00`);
+    }
+    if (to) {
+      where.push('cl.call_timestamp <= ?');
+      params.push(`${String(to).trim()} 23:59:59`);
+    }
+    if (q && q.trim()) {
+      const term = `%${q.trim()}%`;
+      where.push('(cl.phone_number LIKE ? OR cl.contact_name LIKE ? OR cl.staff_name LIKE ? OR s.full_name LIKE ?)');
+      params.push(term, term, term, term);
+    }
+
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+
+    const [rows] = await pool.query(
+      `SELECT
+         cl.staff_id as id,
+         COALESCE(s.employee_id, cl.employee_id, '') as employeeId,
+         COALESCE(s.full_name, cl.staff_name, 'Staff') as name,
+         COALESCE(s.designation, '') as designation,
+         COALESCE(s.role, '') as role,
+         COUNT(*) as total,
+         SUM(CASE WHEN cl.call_type = 'INCOMING' THEN 1 ELSE 0 END) as incoming,
+         SUM(CASE WHEN cl.call_type = 'OUTGOING' THEN 1 ELSE 0 END) as outgoing,
+         SUM(CASE WHEN cl.call_type = 'MISSED' THEN 1 ELSE 0 END) as missed,
+         SUM(CASE WHEN cl.call_type = 'REJECTED' THEN 1 ELSE 0 END) as rejected,
+         SUM(CASE WHEN cl.duration_seconds > 30 THEN 1 ELSE 0 END) as over30,
+         SUM(CASE WHEN cl.call_type IN ('INCOMING', 'OUTGOING') AND cl.duration_seconds = 0 THEN 1 ELSE 0 END) as zero,
+         SUM(CASE WHEN cl.call_type NOT IN ('MISSED', 'REJECTED') THEN cl.duration_seconds ELSE 0 END) as talkSec,
+         SUM(CASE WHEN cl.is_added_to_entry = 1 THEN 1 ELSE 0 END) as logged,
+         SUM(CASE WHEN cl.is_added_to_entry = 0 THEN 1 ELSE 0 END) as pending
+       FROM staff_call_logs cl
+       LEFT JOIN staff_users s ON cl.staff_id = s.id
+       ${whereSql}
+       GROUP BY cl.staff_id, COALESCE(s.employee_id, cl.employee_id, ''), COALESCE(s.full_name, cl.staff_name, 'Staff'), COALESCE(s.designation, ''), COALESCE(s.role, '')`,
+      params
+    );
+
+    // Reconnected missed calls per staff (missed call followed by an answered call to same 10-digit number on the same IST day)
+    const reconWhere = ["m.call_type = 'MISSED'"];
+    const reconParams = [];
+    if (staffId && staffId !== 'ALL') {
+      reconWhere.push('m.staff_id = ?');
+      reconParams.push(staffId === 'MINE' ? callerId : staffId);
+    }
+    if (from) {
+      reconWhere.push('m.call_timestamp >= ?');
+      reconParams.push(`${String(from).trim()} 00:00:00`);
+    }
+    if (to) {
+      reconWhere.push('m.call_timestamp <= ?');
+      reconParams.push(`${String(to).trim()} 23:59:59`);
+    }
+    if (q && q.trim()) {
+      const term = `%${q.trim()}%`;
+      reconWhere.push('(m.phone_number LIKE ? OR m.contact_name LIKE ? OR m.staff_name LIKE ? OR s.full_name LIKE ?)');
+      reconParams.push(term, term, term, term);
+    }
+
+    const [reconRows] = await pool.query(
+      `SELECT
+         m.staff_id as id,
+         COUNT(DISTINCT CONCAT(RIGHT(REPLACE(REPLACE(m.phone_number, '+', ''), ' ', ''), 10), '|', DATE(DATE_ADD(m.call_timestamp, INTERVAL 330 MINUTE)))) as reconnected
+       FROM staff_call_logs m
+       LEFT JOIN staff_users s ON m.staff_id = s.id
+       WHERE ${reconWhere.join(' AND ')}
+         AND EXISTS (
+           SELECT 1 FROM staff_call_logs a
+           WHERE a.staff_id = m.staff_id
+             AND a.call_type NOT IN ('MISSED', 'REJECTED')
+             AND a.duration_seconds > 0
+             AND a.call_timestamp > m.call_timestamp
+             AND DATE(DATE_ADD(a.call_timestamp, INTERVAL 330 MINUTE)) = DATE(DATE_ADD(m.call_timestamp, INTERVAL 330 MINUTE))
+             AND RIGHT(REPLACE(REPLACE(a.phone_number, '+', ''), ' ', ''), 10) = RIGHT(REPLACE(REPLACE(m.phone_number, '+', ''), ' ', ''), 10)
+         )
+       GROUP BY m.staff_id`,
+      reconParams
+    );
+
+    const reconMap = new Map(reconRows.map((r) => [String(r.id), Number(r.reconnected || 0)]));
+    const summary = { total: 0, incoming: 0, outgoing: 0, missed: 0, rejected: 0, logged: 0, pending: 0 };
+
+    const data = rows.map((r) => {
+      const total = Number(r.total || 0);
+      const incoming = Number(r.incoming || 0);
+      const outgoing = Number(r.outgoing || 0);
+      const missed = Number(r.missed || 0);
+      const rejected = Number(r.rejected || 0);
+      const logged = Number(r.logged || 0);
+      const pending = Number(r.pending || 0);
+      summary.total += total;
+      summary.incoming += incoming;
+      summary.outgoing += outgoing;
+      summary.missed += missed;
+      summary.rejected += rejected;
+      summary.logged += logged;
+      summary.pending += pending;
+      return {
+        id: String(r.id),
+        employeeId: r.employeeId || '',
+        name: r.name || 'Staff',
+        designation: r.designation || '',
+        role: r.role || '',
+        total,
+        incoming,
+        outgoing,
+        missed,
+        reconnected: reconMap.get(String(r.id)) || 0,
+        rejected,
+        over30: Number(r.over30 || 0),
+        zero: Number(r.zero || 0),
+        talkSec: Number(r.talkSec || 0),
+      };
+    });
+
+    return res.status(200).json({ success: true, summary, data });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getTrackingStatus,
   enableTracking,
   syncCallLogs,
   getCallLogs,
+  getCallLogsEmployeeSummary,
   markCallLogLogged,
   clearOldCallLogs,
 };
