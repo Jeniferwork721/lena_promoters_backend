@@ -879,6 +879,8 @@ async function getLeaves(req, res, next) {
       } else {
         where.push('1=0');
       }
+    } else if (stage === 'all_pending' && isAnyApprover) {
+      // Already filtered to la.status LIKE 'PENDING%' above so every approver can view all pending leaves
     } else if (status && status !== 'ALL') {
       if (!canMonitorFlow && status !== 'APPROVED') {
         where.push('(la.status = ? AND la.employee_id = ?)');
