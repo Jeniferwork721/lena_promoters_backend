@@ -429,9 +429,9 @@ async function loginWithOtp(req, res, next) {
       await pool.query('UPDATE otp_codes SET is_used = 1 WHERE id = ?', [records[0].id]);
     }
 
-    // Find or create staff session
+    // Find active staff session (relieved employees with is_active = 0 cannot log in)
     let [users] = await pool.query(
-      'SELECT * FROM staff_users WHERE (email = ? OR phone_number = ?) LIMIT 1',
+      'SELECT * FROM staff_users WHERE (email = ? OR phone_number = ?) AND is_active = 1 LIMIT 1',
       [cleanInput, cleanInput]
     );
 
@@ -569,10 +569,10 @@ async function registerEmployee(req, res, next) {
       ? inputEmail
       : (cleanInput.includes('@') ? cleanInput : '');
 
-    // Strict uniqueness check: Mobile number cannot be registered repeatedly
+    // Strict uniqueness check: Mobile number cannot be registered repeatedly among active staff
     if (staffPhone) {
       const [existingPhone] = await pool.query(
-        'SELECT id FROM staff_users WHERE phone_number = ? LIMIT 1',
+        'SELECT id FROM staff_users WHERE phone_number = ? AND is_active = 1 LIMIT 1',
         [staffPhone]
       );
       if (existingPhone.length > 0) {

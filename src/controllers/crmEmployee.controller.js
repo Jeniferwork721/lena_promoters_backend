@@ -380,31 +380,36 @@ async function createEmployee(req, res, next) {
       });
     }
 
-    // Phone uniqueness check across all staff
+    // Phone uniqueness check across active staff only (relieved employees' office numbers can be reused)
     const [phoneExists] = await pool.query(
-      'SELECT id FROM staff_users WHERE phone_number = ? LIMIT 1',
+      'SELECT id FROM staff_users WHERE phone_number = ? AND is_active = 1 LIMIT 1',
       [cleanPhone]
     );
     if (phoneExists.length > 0) {
       return res.status(409).json({
         success: false,
-        message: 'Phone number is already registered. Please use a different phone number.',
+        message: 'Phone number is already registered to an active employee. Please use a different phone number.',
         errors: { phone: 'Already registered' },
       });
     }
 
-    // Email uniqueness check across all staff (if provided, otherwise auto-generated)
+    // Email uniqueness check across all staff (auto-generated phone emails colliding with relieved staff are suffixed)
     if (email && email.trim()) {
       const [emailExists] = await pool.query(
-        'SELECT id FROM staff_users WHERE email = ? LIMIT 1',
+        'SELECT id, is_active FROM staff_users WHERE email = ? LIMIT 1',
         [cleanEmail]
       );
       if (emailExists.length > 0) {
-        return res.status(409).json({
-          success: false,
-          message: 'Email address is already registered. Please use a different email address.',
-          errors: { email: 'Already registered' },
-        });
+        const isAutoPhoneEmail = cleanEmail === `${cleanPhone}@lenapromoters.com`;
+        if (isAutoPhoneEmail && Number(emailExists[0].is_active) === 0) {
+          cleanEmail = `${cleanPhone}_${Date.now().toString().slice(-5)}@lenapromoters.com`;
+        } else {
+          return res.status(409).json({
+            success: false,
+            message: 'Email address is already registered. Please use a different email address.',
+            errors: { email: 'Already registered' },
+          });
+        }
       }
     }
 
@@ -858,9 +863,9 @@ async function updateEmployee(req, res, next) {
       return res.status(400).json({ success: false, message: 'Valid 10-digit phone number starting with 6-9 is required.', errors: { phone: 'Invalid' } });
     }
 
-    // Phone uniqueness check against OTHER staff members
+    // Phone uniqueness check against OTHER active staff members (relieved numbers can be reused)
     const [phoneExists] = await pool.query(
-      'SELECT id FROM staff_users WHERE phone_number = ? AND id != ? LIMIT 1',
+      'SELECT id FROM staff_users WHERE phone_number = ? AND id != ? AND is_active = 1 LIMIT 1',
       [cleanPhone, employeeId]
     );
     if (phoneExists.length > 0) {
@@ -1239,21 +1244,13 @@ async function reactivateEmployee(req, res, next) {
   try {
     await ensureRelieveColumns();
     const employeeId = req.params.id;
-    const [empRows] = await pool.query('SELECT * FROM staff_users WHERE id = ? LIMIT 1', [employeeId]);
+    const [empRows] = await pool.query('SELECT id, full_name, employee_id, is_active, relieving_date FROM staff_users WHERE id = ? LIMIT 1', [employeeId]);
     if (empRows.length === 0) {
       return res.status(404).json({ success: false, message: 'Employee not found.' });
     }
-    const staff = empRows[0];
-
-    await pool.query(
-      'UPDATE staff_users SET is_active = 1, relieving_date = NULL, relieving_reason = NULL WHERE id = ?',
-      [employeeId]
-    );
-
-    return res.status(200).json({
-      success: true,
-      message: `${staff.full_name} (${staff.employee_id}) has been reactivated.`,
-      data: { id: String(employeeId), isActive: true },
+    return res.status(403).json({
+      success: false,
+      message: 'Relieved employees cannot be reactivated. Please add a new employee record instead.',
     });
   } catch (err) {
     next(err);

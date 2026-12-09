@@ -47,15 +47,30 @@ async function initializeDatabase() {
         \`employee_id\` VARCHAR(50) NOT NULL UNIQUE,
         \`full_name\` VARCHAR(150) NOT NULL,
         \`email\` VARCHAR(150) NOT NULL UNIQUE,
-        \`phone_number\` VARCHAR(25) NOT NULL UNIQUE,
+        \`phone_number\` VARCHAR(25) NOT NULL,
         \`password_hash\` VARCHAR(255) NOT NULL,
         \`branch_location\` VARCHAR(120) NOT NULL DEFAULT 'Chennai - Tambaram Branch',
         \`role\` VARCHAR(50) NOT NULL DEFAULT 'STAFF',
         \`is_active\` TINYINT(1) NOT NULL DEFAULT 1,
         \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX \`idx_staff_phone\` (\`phone_number\`)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
+
+    // Allow reusing office phone numbers of relieved (is_active = 0) employees by dropping UNIQUE on phone_number
+    try {
+      const [uniqIdx] = await connection.query("SHOW INDEX FROM `staff_users` WHERE Column_name = 'phone_number' AND Non_unique = 0");
+      for (const idx of uniqIdx) {
+        if (idx.Key_name && idx.Key_name !== 'PRIMARY') {
+          await connection.query(`ALTER TABLE \`staff_users\` DROP INDEX \`${idx.Key_name}\``);
+        }
+      }
+      const [phoneIdx] = await connection.query("SHOW INDEX FROM `staff_users` WHERE Key_name = 'idx_staff_phone'");
+      if (phoneIdx.length === 0) {
+        await connection.query('ALTER TABLE `staff_users` ADD INDEX `idx_staff_phone` (`phone_number`)');
+      }
+    } catch (_) {}
 
     // 1b. Ensure CRM Columns on staff_users (department, designation, permissions, team_id, plain_password)
     const criticalStaffCols = [
