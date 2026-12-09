@@ -12,8 +12,10 @@ const pool = mysql.createPool({
   database: process.env.DB_NAME || 'lena_promoters_db',
   port: parseInt(process.env.DB_PORT || '3306', 10),
   waitForConnections: true,
-  connectionLimit: 15,
+  connectionLimit: parseInt(process.env.DB_POOL_LIMIT || '25', 10),
   queueLimit: 0,
+  enableKeepAlive: true,
+  keepAliveInitialDelay: 10000,
   ssl: sslConfig,
 });
 
@@ -1004,12 +1006,21 @@ async function initializeDatabase() {
         \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
         INDEX \`idx_rep_emp_date\` (\`employee_id\`, \`report_date\`),
+        INDEX \`idx_rep_date\` (\`report_date\`, \`id\`),
         INDEX \`idx_rep_cust_lead\` (\`customer_lead_id\`),
         INDEX \`idx_rep_call_status\` (\`call_status\`),
         INDEX \`idx_rep_contact\` (\`contact_phone\`),
         INDEX \`idx_rep_followup\` (\`follow_up_date\`, \`work_status\`)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
+
+    // Ensure idx_rep_date exists on existing work_reports tables for fast date-ordered MD queries
+    try {
+      const [idxCheck] = await connection.query("SHOW INDEX FROM `work_reports` WHERE Key_name = 'idx_rep_date'");
+      if (idxCheck.length === 0) {
+        await connection.query('ALTER TABLE `work_reports` ADD INDEX `idx_rep_date` (`report_date`, `id`)');
+      }
+    } catch (_) {}
 
     // Ensure new columns exist on work_reports if table was created previously
     const reportExtraCols = [

@@ -65,16 +65,16 @@ async function getCustomerLeads(req, res, next) {
       params.push(searchTerm, searchTerm);
     }
 
-    // Filter: called=true / called=false
+    // Filter: called=true / called=false (split OR into separate index-friendly EXISTS)
     if (called === 'true' || called === true) {
-      whereConditions.push(`EXISTS (
-        SELECT 1 FROM work_reports wr 
-        WHERE wr.customer_lead_id = cl.id OR wr.contact_phone = cl.phone
+      whereConditions.push(`(
+        EXISTS (SELECT 1 FROM work_reports wr WHERE wr.customer_lead_id = cl.id)
+        OR EXISTS (SELECT 1 FROM work_reports wr WHERE wr.contact_phone = cl.phone)
       )`);
     } else if (called === 'false' || called === false) {
-      whereConditions.push(`NOT EXISTS (
-        SELECT 1 FROM work_reports wr 
-        WHERE wr.customer_lead_id = cl.id OR wr.contact_phone = cl.phone
+      whereConditions.push(`(
+        NOT EXISTS (SELECT 1 FROM work_reports wr WHERE wr.customer_lead_id = cl.id)
+        AND NOT EXISTS (SELECT 1 FROM work_reports wr WHERE wr.contact_phone = cl.phone)
       )`);
     }
 
@@ -102,9 +102,9 @@ async function getCustomerLeads(req, res, next) {
         emp_user.full_name as employeeName,
         DATE_FORMAT(cl.assigned_at, '%Y-%m-%d') as assignedAt,
         cl.created_at as createdAt,
-        EXISTS (
-          SELECT 1 FROM work_reports wr 
-          WHERE wr.customer_lead_id = cl.id OR wr.contact_phone = cl.phone
+        (
+          EXISTS (SELECT 1 FROM work_reports wr WHERE wr.customer_lead_id = cl.id)
+          OR EXISTS (SELECT 1 FROM work_reports wr WHERE wr.contact_phone = cl.phone)
         ) as isCalled
       FROM customer_leads cl
       LEFT JOIN staff_users lead_user ON cl.lead_id = lead_user.id

@@ -24,10 +24,17 @@ async function ensureCallLogsTable() {
         \`synced_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         UNIQUE KEY \`uq_staff_device_call\` (\`staff_id\`, \`device_call_key\`),
         INDEX \`idx_call_staff_time\` (\`staff_id\`, \`call_timestamp\`),
+        INDEX \`idx_call_time\` (\`call_timestamp\`, \`id\`),
         INDEX \`idx_call_phone_time\` (\`phone_number\`, \`call_timestamp\`),
         INDEX \`idx_call_type_time\` (\`call_type\`, \`call_timestamp\`)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
+    try {
+      const [idx] = await pool.query("SHOW INDEX FROM `staff_call_logs` WHERE Key_name = 'idx_call_time'");
+      if (idx.length === 0) {
+        await pool.query('ALTER TABLE `staff_call_logs` ADD INDEX `idx_call_time` (`call_timestamp`, `id`)');
+      }
+    } catch (_) {}
     try {
       const [col] = await pool.query("SHOW COLUMNS FROM `staff_users` LIKE 'call_log_tracking_since'");
       if (col.length === 0) {
@@ -391,12 +398,12 @@ async function getCallLogs(req, res, next) {
     }
 
     if (from) {
-      baseWhere.push('DATE(cl.call_timestamp) >= ?');
-      baseParams.push(from);
+      baseWhere.push('cl.call_timestamp >= ?');
+      baseParams.push(`${String(from).trim()} 00:00:00`);
     }
     if (to) {
-      baseWhere.push('DATE(cl.call_timestamp) <= ?');
-      baseParams.push(to);
+      baseWhere.push('cl.call_timestamp <= ?');
+      baseParams.push(`${String(to).trim()} 23:59:59`);
     }
     if (q && q.trim()) {
       const term = `%${q.trim()}%`;
@@ -445,15 +452,19 @@ async function getCallLogs(req, res, next) {
     }
 
     const listWhereSql = listWhere.length > 0 ? `WHERE ${listWhere.join(' AND ')}` : '';
+    const hasSubFilter = (type && type.toUpperCase() !== 'ALL') || (status && ['LOGGED', 'PENDING'].includes(status.toUpperCase()));
 
-    const [countRows] = await pool.query(
-      `SELECT COUNT(*) as total
-       FROM staff_call_logs cl
-       LEFT JOIN staff_users s ON cl.staff_id = s.id
-       ${listWhereSql}`,
-      listParams
-    );
-    const filteredTotal = Number(countRows[0]?.total || 0);
+    let filteredTotal = summary.total;
+    if (hasSubFilter) {
+      const [countRows] = await pool.query(
+        `SELECT COUNT(*) as total
+         FROM staff_call_logs cl
+         LEFT JOIN staff_users s ON cl.staff_id = s.id
+         ${listWhereSql}`,
+        listParams
+      );
+      filteredTotal = Number(countRows[0]?.total || 0);
+    }
 
     const [rows] = await pool.query(
       `SELECT

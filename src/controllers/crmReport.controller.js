@@ -15,37 +15,45 @@ function isValidPhoneNumber(phone) {
 }
 
 /**
- * Helper: Ensures new work_reports columns exist dynamically
+ * Helper: Ensures new work_reports columns exist dynamically (runs once per server process)
  */
+let workReportsEnsuredPromise = null;
 async function ensureWorkReportsColumns() {
-  const extraCols = [
-    { name: 'discussed_layout', type: 'TEXT NULL' },
-    { name: 'corner_plot', type: 'VARCHAR(10) NULL' },
-    { name: 'not_interested_reason', type: 'TEXT NULL' },
-    { name: 'client_location', type: 'VARCHAR(255) NULL' },
-    { name: 'interested_schemes', type: 'VARCHAR(255) NULL' },
-  ];
-  for (const col of extraCols) {
-    try {
-      const [exists] = await pool.query(`SHOW COLUMNS FROM work_reports LIKE '${col.name}'`);
-      if (exists.length === 0) {
-        await pool.query(`ALTER TABLE work_reports ADD COLUMN ${col.name} ${col.type}`);
-      }
-    } catch (_) {}
-  }
-  // Ensure columns that are nullable according to v2.1 spec allow NULL in MySQL
-  const nullableCols = [
-    { name: 'customer_name', type: 'VARCHAR(150) NULL' },
-    { name: 'whatsapp_phone', type: 'VARCHAR(25) NULL' },
-    { name: 'source', type: 'VARCHAR(100) NULL' },
-    { name: 'next_action', type: 'VARCHAR(100) NULL' },
-    { name: 'work_status', type: 'VARCHAR(50) NULL DEFAULT "Ongoing"' },
-  ];
-  for (const col of nullableCols) {
-    try {
-      await pool.query(`ALTER TABLE work_reports MODIFY COLUMN ${col.name} ${col.type}`);
-    } catch (_) {}
-  }
+  if (workReportsEnsuredPromise) return workReportsEnsuredPromise;
+  workReportsEnsuredPromise = (async () => {
+    const extraCols = [
+      { name: 'discussed_layout', type: 'TEXT NULL' },
+      { name: 'corner_plot', type: 'VARCHAR(10) NULL' },
+      { name: 'not_interested_reason', type: 'TEXT NULL' },
+      { name: 'client_location', type: 'VARCHAR(255) NULL' },
+      { name: 'interested_schemes', type: 'VARCHAR(255) NULL' },
+    ];
+    for (const col of extraCols) {
+      try {
+        const [exists] = await pool.query(`SHOW COLUMNS FROM work_reports LIKE '${col.name}'`);
+        if (exists.length === 0) {
+          await pool.query(`ALTER TABLE work_reports ADD COLUMN ${col.name} ${col.type}`);
+        }
+      } catch (_) {}
+    }
+    // Ensure columns that are nullable according to v2.1 spec allow NULL in MySQL
+    const nullableCols = [
+      { name: 'customer_name', type: 'VARCHAR(150) NULL' },
+      { name: 'whatsapp_phone', type: 'VARCHAR(25) NULL' },
+      { name: 'source', type: 'VARCHAR(100) NULL' },
+      { name: 'next_action', type: 'VARCHAR(100) NULL' },
+      { name: 'work_status', type: 'VARCHAR(50) NULL DEFAULT "Ongoing"' },
+    ];
+    for (const col of nullableCols) {
+      try {
+        await pool.query(`ALTER TABLE work_reports MODIFY COLUMN ${col.name} ${col.type}`);
+      } catch (_) {}
+    }
+  })().catch((err) => {
+    workReportsEnsuredPromise = null;
+    throw err;
+  });
+  return workReportsEnsuredPromise;
 }
 
 /**

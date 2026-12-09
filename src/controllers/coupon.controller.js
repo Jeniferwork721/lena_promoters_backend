@@ -1321,9 +1321,12 @@ async function getCustomerCoupons(req, res, next) {
 }
 
 /**
- * Helper: Ensures lucky_draw_events and all related tables/columns exist dynamically
+ * Helper: Ensures lucky_draw_events and all related tables/columns exist dynamically (runs once per server process)
  */
+let luckyDrawEventsEnsuredPromise = null;
 async function ensureLuckyDrawEventsTable() {
+  if (luckyDrawEventsEnsuredPromise) return luckyDrawEventsEnsuredPromise;
+  luckyDrawEventsEnsuredPromise = (async () => {
   try {
     await pool.query(`
       CREATE TABLE IF NOT EXISTS lucky_draw_events (
@@ -1424,8 +1427,11 @@ async function ensureLuckyDrawEventsTable() {
       `);
     } catch (_) {}
   } catch (err) {
+    luckyDrawEventsEnsuredPromise = null;
     console.warn('⚠️ [ensureLuckyDrawEventsTable] DB init notice:', err.message);
   }
+  })();
+  return luckyDrawEventsEnsuredPromise;
 }
 
 /**
