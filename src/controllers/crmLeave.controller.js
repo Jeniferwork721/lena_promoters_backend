@@ -811,11 +811,13 @@ async function getLeaves(req, res, next) {
     let where = ['1=1'];
     let params = [];
 
+    const isAnyApprover = isHR || isMD || isGM || isSalesHead || isDocHead || isLead;
+
     // Role-based scope
     if (isHR || isMD) {
       // HR/MD/CFO sees all staff leaves
-    } else if (isGM || isSalesHead || isDocHead) {
-      // GM / Sales Head / Doc Head sees company staff leaves (except Admin)
+    } else if (isGM || isSalesHead || isDocHead || (isLead && stage === 'all_pending')) {
+      // Everybody in an approval position can see all pending leaves (approve button is still restricted to their own tier)
       where.push("s.role NOT IN ('ADMIN', 'SUPER_ADMIN')");
     } else if (isLead) {
       // Team lead sees own leaves + leaves of teammates in lead teams
@@ -830,6 +832,10 @@ async function getLeaves(req, res, next) {
       // Individual employee only sees own leaves
       where.push('la.employee_id = ?');
       params.push(callerId);
+    }
+
+    if (stage === 'all_pending' && isAnyApprover) {
+      where.push("la.status LIKE 'PENDING%'");
     }
 
     // Filter by stage / pending my approval (Strict Sequential Flow: only show current stage to that approver)
