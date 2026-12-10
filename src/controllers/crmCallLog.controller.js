@@ -1,8 +1,13 @@
 const { pool } = require('../config/db');
 const { getManagedTeamIds } = require('../utils/teamScope');
-const { analyzeReconnects } = require('../utils/callRules');
+const {
+  normalizePhone,
+  rebuildPairsInTx,
+  backfillReconnectCycles,
+} = require('../utils/reconnectCycles');
 
 let tableEnsured = false;
+let backfillStarted = false;
 
 async function ensureCallLogsTable() {
   if (tableEnsured) return;
@@ -47,7 +52,55 @@ async function ensureCallLogsTable() {
         await pool.query('ALTER TABLE `staff_users` ADD COLUMN `call_log_tracking_since` DATETIME NULL');
       }
     } catch (_) {}
+    try {
+      const [colPhoneNorm] = await pool.query("SHOW COLUMNS FROM `staff_call_logs` LIKE 'phone_normalized'");
+      if (colPhoneNorm.length === 0) {
+        await pool.query('ALTER TABLE `staff_call_logs` ADD COLUMN `phone_normalized` VARCHAR(15) NULL AFTER `phone_number`');
+      }
+      const [colCycleId] = await pool.query("SHOW COLUMNS FROM `staff_call_logs` LIKE 'reconnect_cycle_id'");
+      if (colCycleId.length === 0) {
+        await pool.query('ALTER TABLE `staff_call_logs` ADD COLUMN `reconnect_cycle_id` BIGINT NULL AFTER `crm_report_id`');
+      }
+      const [idxStaffPhoneTs] = await pool.query("SHOW INDEX FROM `staff_call_logs` WHERE Key_name = 'ix_call_logs_staff_phone_ts'");
+      if (idxStaffPhoneTs.length === 0) {
+        await pool.query('ALTER TABLE `staff_call_logs` ADD INDEX `ix_call_logs_staff_phone_ts` (`staff_id`, `phone_normalized`, `call_timestamp`)');
+      }
+      const [idxCycle] = await pool.query("SHOW INDEX FROM `staff_call_logs` WHERE Key_name = 'ix_call_logs_reconnect_cycle'");
+      if (idxCycle.length === 0) {
+        await pool.query('ALTER TABLE `staff_call_logs` ADD INDEX `ix_call_logs_reconnect_cycle` (`reconnect_cycle_id`)');
+      }
+    } catch (_) {}
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS \`reconnect_cycles\` (
+        \`id\` BIGINT PRIMARY KEY AUTO_INCREMENT,
+        \`staff_id\` BIGINT NOT NULL,
+        \`phone_normalized\` VARCHAR(15) NOT NULL,
+        \`status\` VARCHAR(10) NOT NULL,
+        \`first_missed_at\` DATETIME NOT NULL,
+        \`last_missed_at\` DATETIME NOT NULL,
+        \`missed_count\` INT NOT NULL DEFAULT 0,
+        \`attempt_count\` INT NOT NULL DEFAULT 0,
+        \`closed_at\` DATETIME NULL,
+        \`closed_by_call_log_id\` BIGINT NULL,
+        \`open_key\` VARCHAR(40) NULL,
+        UNIQUE KEY \`ux_one_open_cycle\` (\`open_key\`),
+        INDEX \`ix_cycles_staff_status\` (\`staff_id\`, \`status\`, \`closed_at\`),
+        INDEX \`ix_cycles_staff_phone\` (\`staff_id\`, \`phone_normalized\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
     tableEnsured = true;
+    if (!backfillStarted) {
+      backfillStarted = true;
+      pool.query('SELECT 1 FROM `staff_call_logs` WHERE `phone_normalized` IS NULL LIMIT 1')
+        .then(([rows]) => {
+          if (rows.length > 0) {
+            return backfillReconnectCycles(pool).then((r) => {
+              console.log('🔁 Reconnect cycles backfill completed:', r);
+            });
+          }
+        })
+        .catch((err) => console.error('Reconnect backfill warning:', err.message));
+    }
   } catch (err) {
     console.error('ensureCallLogsTable warning:', err.message);
   }
@@ -264,6 +317,7 @@ async function syncCallLogs(req, res, next) {
       }
 
       const phone = rawPhone.slice(0, 30);
+      const phoneNormalized = normalizePhone(rawPhone);
       const contactName = String(item.contactName || item.name || '').trim().slice(0, 150) || null;
       const callType = normalizeCallType(item.callType || item.type);
       const durationSeconds = Math.max(0, parseInt(item.durationSeconds ?? item.duration ?? 0, 10) || 0);
@@ -277,6 +331,7 @@ async function syncCallLogs(req, res, next) {
         staffInfo.full_name || null,
         staffInfo.branch_location || null,
         phone,
+        phoneNormalized || null,
         contactName,
         callType,
         durationSeconds,
@@ -298,20 +353,49 @@ async function syncCallLogs(req, res, next) {
       });
     }
 
-    const placeholders = values.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+    const placeholders = values.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
     const flatParams = values.flat();
 
-    await pool.query(
-      `INSERT INTO staff_call_logs
-        (staff_id, employee_id, staff_name, branch_location, phone_number, contact_name, call_type, duration_seconds, call_timestamp, device_call_key)
-       VALUES ${placeholders}
-       ON DUPLICATE KEY UPDATE
-        contact_name = COALESCE(NULLIF(VALUES(contact_name), ''), contact_name),
-        duration_seconds = GREATEST(duration_seconds, VALUES(duration_seconds)),
-        staff_name = COALESCE(VALUES(staff_name), staff_name),
-        branch_location = COALESCE(VALUES(branch_location), branch_location)`,
-      flatParams
-    );
+    const touchedPairs = [];
+    const seenPairKeys = new Set();
+    for (const v of values) {
+      const pNorm = v[5];
+      const cType = v[7];
+      if (pNorm && (cType === 'MISSED' || cType === 'OUTGOING' || cType === 'INCOMING')) {
+        const key = `${v[0]}|${pNorm}`;
+        if (!seenPairKeys.has(key)) {
+          seenPairKeys.add(key);
+          touchedPairs.push({ staffId: v[0], phoneNormalized: pNorm });
+        }
+      }
+    }
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.query(
+        `INSERT INTO staff_call_logs
+          (staff_id, employee_id, staff_name, branch_location, phone_number, phone_normalized, contact_name, call_type, duration_seconds, call_timestamp, device_call_key)
+         VALUES ${placeholders}
+         ON DUPLICATE KEY UPDATE
+          phone_normalized = COALESCE(VALUES(phone_normalized), phone_normalized),
+          contact_name = COALESCE(NULLIF(VALUES(contact_name), ''), contact_name),
+          duration_seconds = GREATEST(duration_seconds, VALUES(duration_seconds)),
+          staff_name = COALESCE(VALUES(staff_name), staff_name),
+          branch_location = COALESCE(VALUES(branch_location), branch_location)`,
+        flatParams
+      );
+      if (touchedPairs.length > 0) {
+        await rebuildPairsInTx(conn, touchedPairs);
+      }
+      await conn.commit();
+    } catch (txErr) {
+      await conn.rollback();
+      throw txErr;
+    } finally {
+      conn.release();
+    }
+    empSummaryCache.clear();
 
     return res.status(200).json({
       success: true,
@@ -403,13 +487,14 @@ async function getCallLogs(req, res, next) {
       }
     }
 
+    const fUtc = from ? istDayStartUtcSql(from, 0) : null;
+    const tUtc = to ? istDayStartUtcSql(to, 1) : null;
+
     if (from) {
-      const fUtc = istDayStartUtcSql(from, 0);
       baseWhere.push('cl.call_timestamp >= ?');
       baseParams.push(fUtc || `${String(from).trim()} 00:00:00`);
     }
     if (to) {
-      const tUtc = istDayStartUtcSql(to, 1);
       baseWhere.push(tUtc ? 'cl.call_timestamp < ?' : 'cl.call_timestamp <= ?');
       baseParams.push(tUtc || `${String(to).trim()} 23:59:59`);
     }
@@ -436,6 +521,68 @@ async function getCallLogs(req, res, next) {
       baseParams
     );
 
+    // Reconnect cycle counts from reconnect_cycles (scoped like call list; pending ignores date filter)
+    const rcWhere = [];
+    const rcParams = [];
+    if (staffId === 'MINE' || mineOnly === 'true' || mineOnly === true || isSingleEmployee) {
+      rcWhere.push('rc.staff_id = ?');
+      rcParams.push(callerId);
+    } else if (!isMD && (isLead || hasManagedTeams)) {
+      if (staffId && staffId !== 'ALL') {
+        rcWhere.push('rc.staff_id = ?');
+        rcParams.push(staffId);
+      } else if (hasManagedTeams) {
+        rcWhere.push('(rc.staff_id = ? OR s.team_id IN (?))');
+        rcParams.push(callerId, managedTeamIds);
+      } else {
+        const [tRows] = await pool.query('SELECT id FROM teams WHERE lead_id = ?', [callerId]);
+        const tIds = tRows.map((t) => t.id);
+        if (tIds.length > 0) {
+          rcWhere.push(`(rc.staff_id = ? OR s.team_id IN (${tIds.map(() => '?').join(',')}))`);
+          rcParams.push(callerId, ...tIds);
+        } else {
+          rcWhere.push('rc.staff_id = ?');
+          rcParams.push(callerId);
+        }
+      }
+    } else if (isMD && staffId && staffId !== 'ALL') {
+      rcWhere.push('rc.staff_id = ?');
+      rcParams.push(staffId);
+    }
+
+    if (q && q.trim()) {
+      const term = `%${q.trim()}%`;
+      rcWhere.push('(rc.phone_normalized LIKE ? OR s.full_name LIKE ?)');
+      rcParams.push(term, term);
+    }
+
+    const closedConds = ["rc.status = 'CLOSED'"];
+    const closedParams = [];
+    if (from) {
+      closedConds.push('rc.closed_at >= ?');
+      closedParams.push(fUtc || `${String(from).trim()} 00:00:00`);
+    }
+    if (to) {
+      closedConds.push(tUtc ? 'rc.closed_at < ?' : 'rc.closed_at <= ?');
+      closedParams.push(tUtc || `${String(to).trim()} 23:59:59`);
+    }
+    const closedExpr = closedConds.join(' AND ');
+    rcWhere.push(`(rc.status = 'OPEN' OR (${closedExpr}))`);
+
+    const needRcStaffJoin = Boolean(q && q.trim()) || (!isMD && (isLead || hasManagedTeams) && !(staffId && staffId !== 'ALL'));
+    const [rcRows] = await pool.query(
+      `SELECT
+         SUM(CASE WHEN rc.status = 'OPEN' THEN 1 ELSE 0 END) AS pending,
+         SUM(CASE WHEN ${closedExpr} THEN 1 ELSE 0 END) AS successful
+       FROM reconnect_cycles rc
+       ${needRcStaffJoin ? 'LEFT JOIN staff_users s ON rc.staff_id = s.id' : ''}
+       WHERE ${rcWhere.join(' AND ')}`,
+      [...closedParams, ...rcParams, ...closedParams]
+    );
+
+    const rcPending = Number(rcRows[0]?.pending || 0);
+    const rcSuccessful = Number(rcRows[0]?.successful || 0);
+
     const summary = {
       total: Number(summaryRows[0]?.total || 0),
       incoming: Number(summaryRows[0]?.incoming || 0),
@@ -444,40 +591,12 @@ async function getCallLogs(req, res, next) {
       rejected: Number(summaryRows[0]?.rejected || 0),
       logged: Number(summaryRows[0]?.logged || 0),
       pending: Number(summaryRows[0]?.pending || 0),
-      reconnect: { uniqueCustomers: 0, successful: 0, pending: 0 },
+      reconnect: {
+        uniqueCustomers: rcSuccessful + rcPending,
+        successful: rcSuccessful,
+        pending: rcPending,
+      },
     };
-
-    if (summary.missed > 0) {
-      const rcWhere = [...baseWhere, "cl.call_type IN ('MISSED', 'OUTGOING', 'INCOMING')"];
-      const [rcSlimRows] = await pool.query(
-        `SELECT
-           cl.id,
-           cl.staff_id as staffId,
-           cl.phone_number as phoneNumber,
-           cl.call_type as callType,
-           cl.duration_seconds as durationSeconds,
-           cl.call_timestamp as callTimestamp
-         FROM staff_call_logs cl
-         LEFT JOIN staff_users s ON cl.staff_id = s.id
-         WHERE ${rcWhere.join(' AND ')}`,
-        baseParams
-      );
-      const rcPhoneKey = (v) => {
-        const d = String(v || '').replace(/\D/g, '');
-        return d.length > 10 ? d.slice(-10) : d;
-      };
-      const { byStaff } = analyzeReconnects(rcSlimRows, {
-        staffKeyOf: (l) => String(l.staffId),
-        phoneKeyOf: (l) => rcPhoneKey(l.phoneNumber),
-        dayKeyOf: (l) => new Date(toEpochMs(l.callTimestamp)).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }),
-      });
-      const vals = byStaff instanceof Map ? Array.from(byStaff.values()) : Object.values(byStaff || {});
-      for (const v of vals) {
-        summary.reconnect.uniqueCustomers += Number(v.uniqueCustomers || 0);
-        summary.reconnect.successful += Number(v.successful || 0);
-        summary.reconnect.pending += Number(v.pending || 0);
-      }
-    }
 
     const listWhere = [...baseWhere];
     const listParams = [...baseParams];
@@ -683,21 +802,26 @@ async function clearOldCallLogs(req, res, next) {
     const nowSql = toMySqlDateTime(Date.now());
 
     if (targetStaffId && targetStaffId !== 'ALL') {
-      const [del] = await pool.query('DELETE FROM staff_call_logs WHERE staff_id = ?', [targetStaffId]);
+      const [del] = await pool.query(
+        'DELETE FROM staff_call_logs WHERE staff_id = ? AND reconnect_cycle_id IS NULL',
+        [targetStaffId]
+      );
       await pool.query('UPDATE staff_users SET call_log_tracking_since = ? WHERE id = ?', [nowSql, targetStaffId]);
+      empSummaryCache.clear();
       return res.status(200).json({
         success: true,
         deletedCount: del.affectedRows || 0,
-        message: `Cleared ${del.affectedRows || 0} old call logs for employee and anchored upcoming-only tracking from now.`,
+        message: `Cleared ${del.affectedRows || 0} old call logs for employee (reconnect cycle logs preserved) and anchored upcoming-only tracking from now.`,
       });
     }
 
-    const [del] = await pool.query('DELETE FROM staff_call_logs');
+    const [del] = await pool.query('DELETE FROM staff_call_logs WHERE reconnect_cycle_id IS NULL');
     await pool.query('UPDATE staff_users SET call_log_tracking_since = ? WHERE call_log_tracking_since IS NOT NULL', [nowSql]);
+    empSummaryCache.clear();
     return res.status(200).json({
       success: true,
       deletedCount: del.affectedRows || 0,
-      message: `Cleared ${del.affectedRows || 0} old call logs. Only upcoming calls will be recorded going forward.`,
+      message: `Cleared ${del.affectedRows || 0} old call logs (reconnect cycle logs preserved). Only upcoming calls will be recorded going forward.`,
     });
   } catch (err) {
     next(err);
@@ -812,33 +936,60 @@ async function getCallLogsEmployeeSummary(req, res, next) {
       params
     );
 
-    const slimWhere = [...where, "cl.call_type IN ('MISSED', 'OUTGOING', 'INCOMING')"];
-    const [slimRows] = await pool.query(
+    const rcWhere = [];
+    const rcSelectParams = [];
+    const rcWhereParams = [];
+
+    let closedExpr = "rc.status = 'CLOSED'";
+    const closedRangeParams = [];
+    if (fromTs && toTsExclusive) {
+      closedExpr = "rc.status = 'CLOSED' AND rc.closed_at >= ? AND rc.closed_at < ?";
+      closedRangeParams.push(fromTs, toTsExclusive);
+    }
+
+    rcWhere.push(`(rc.status = 'OPEN' OR (${closedExpr}))`);
+    rcWhereParams.push(...closedRangeParams);
+
+    if (filterStaffId) {
+      rcWhere.push('rc.staff_id = ?');
+      rcWhereParams.push(filterStaffId);
+    }
+    if (q) {
+      const term = `%${q}%`;
+      rcWhere.push('(rc.phone_normalized LIKE ? OR s.full_name LIKE ?)');
+      rcWhereParams.push(term, term);
+    }
+
+    rcSelectParams.push(...closedRangeParams, ...closedRangeParams);
+
+    const [cycleRows] = await pool.query(
       `SELECT
-         cl.id,
-         cl.staff_id as staffId,
-         cl.phone_number as phoneNumber,
-         cl.call_type as callType,
-         cl.duration_seconds as durationSeconds,
-         cl.call_timestamp as callTimestamp
-       FROM staff_call_logs cl
-       ${needStaffJoin ? 'LEFT JOIN staff_users s ON cl.staff_id = s.id' : ''}
-       WHERE ${slimWhere.join(' AND ')}`,
-      params
+         rc.staff_id AS staffId,
+         SUM(CASE WHEN rc.status = 'OPEN' THEN 1 ELSE 0 END) AS pending,
+         SUM(CASE WHEN ${closedExpr} THEN 1 ELSE 0 END) AS successful,
+         COALESCE(SUM(CASE WHEN rc.status = 'OPEN' OR (${closedExpr}) THEN rc.attempt_count ELSE 0 END), 0) AS attempts
+       FROM reconnect_cycles rc
+       ${needStaffJoin ? 'LEFT JOIN staff_users s ON rc.staff_id = s.id' : ''}
+       WHERE ${rcWhere.join(' AND ')}
+       GROUP BY rc.staff_id`,
+      [...rcSelectParams, ...rcWhereParams]
     );
 
-    const phoneKey = (v) => {
-      const d = String(v || '').replace(/\D/g, '');
-      return d.length > 10 ? d.slice(-10) : d;
-    };
-    const { byStaff } = analyzeReconnects(slimRows, {
-      staffKeyOf: (l) => String(l.staffId),
-      phoneKeyOf: (l) => phoneKey(l.phoneNumber),
-      dayKeyOf: (l) => {
-        const ms = toEpochMs(l.callTimestamp);
-        return new Date(ms).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-      },
-    });
+    const byStaff = new Map(
+      cycleRows.map((r) => {
+        const pending = Number(r.pending || 0);
+        const successful = Number(r.successful || 0);
+        return [
+          String(r.staffId),
+          {
+            uniqueCustomers: successful + pending,
+            attempts: Number(r.attempts || 0),
+            successful,
+            pending,
+          },
+        ];
+      })
+    );
 
     const [activeStaffRows] = await pool.query(
       `SELECT id, employee_id as employeeId, full_name as name, COALESCE(designation, '') as designation, COALESCE(role, '') as role
@@ -933,12 +1084,164 @@ async function getCallLogsEmployeeSummary(req, res, next) {
   }
 }
 
+/**
+ * GET /call-logs/reconnect-cycles (MD sees all, Lead sees own team + self, Employee sees own)
+ */
+async function getReconnectCycles(req, res, next) {
+  try {
+    await ensureCallLogsTable();
+
+    const callerId = req.staff?.id;
+    if (!callerId) {
+      return res.status(401).json({ success: false, message: 'Staff authentication required.' });
+    }
+
+    const roleUpper = (req.staff?.role || '').toUpperCase();
+    const perms = Array.isArray(req.staff?.permissions)
+      ? req.staff.permissions
+      : (typeof req.staff?.permissions === 'string' ? JSON.parse(req.staff.permissions || '[]') : []);
+    const isMD = ['ADMIN', 'SUPER_ADMIN', 'MD', 'HR'].includes(roleUpper) ||
+      perms.includes('*') ||
+      perms.includes('call_logs_all') ||
+      perms.includes('reports_all') ||
+      perms.includes('reports_employee') ||
+      (roleUpper === 'GENERAL_MANAGER' && perms.includes('call_logs'));
+
+    const managedTeamIds = await getManagedTeamIds(callerId, req.staff);
+    const hasManagedTeams = managedTeamIds.length > 0;
+    const isLead = !isMD && ['TEAM_LEAD', 'LEAD'].includes(roleUpper);
+    const isSingleEmployee = !isMD && !isLead && !hasManagedTeams;
+
+    const page = Math.max(1, parseInt(req.query.page || '1', 10));
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || '50', 10)));
+    const offset = (page - 1) * limit;
+
+    const { status, staffId, from, to } = req.query;
+    const where = [];
+    const params = [];
+
+    if (staffId === 'MINE' || isSingleEmployee) {
+      where.push('rc.staff_id = ?');
+      params.push(callerId);
+    } else if (!isMD && (isLead || hasManagedTeams)) {
+      if (staffId && staffId !== 'ALL') {
+        where.push('rc.staff_id = ?');
+        params.push(staffId);
+      } else if (hasManagedTeams) {
+        where.push('(rc.staff_id = ? OR s.team_id IN (?))');
+        params.push(callerId, managedTeamIds);
+      } else {
+        const [teamRows] = await pool.query('SELECT id FROM teams WHERE lead_id = ?', [callerId]);
+        const teamIds = teamRows.map((t) => t.id);
+        if (teamIds.length > 0) {
+          where.push(`(rc.staff_id = ? OR s.team_id IN (${teamIds.map(() => '?').join(',')}))`);
+          params.push(callerId, ...teamIds);
+        } else {
+          where.push('rc.staff_id = ?');
+          params.push(callerId);
+        }
+      }
+    } else if (isMD && staffId && staffId !== 'ALL') {
+      where.push('rc.staff_id = ?');
+      params.push(staffId);
+    }
+
+    const statusUpper = status ? String(status).trim().toUpperCase() : '';
+    if (statusUpper === 'OPEN' || statusUpper === 'CLOSED') {
+      where.push('rc.status = ?');
+      params.push(statusUpper);
+    }
+
+    const fUtc = from ? istDayStartUtcSql(from, 0) : null;
+    const tUtc = to ? istDayStartUtcSql(to, 1) : null;
+    if (statusUpper !== 'OPEN' && (from || to)) {
+      const closedConds = [];
+      if (from) {
+        closedConds.push('rc.closed_at >= ?');
+        params.push(fUtc || `${String(from).trim()} 00:00:00`);
+      }
+      if (to) {
+        closedConds.push(tUtc ? 'rc.closed_at < ?' : 'rc.closed_at <= ?');
+        params.push(tUtc || `${String(to).trim()} 23:59:59`);
+      }
+      if (statusUpper === 'CLOSED') {
+        where.push(closedConds.join(' AND '));
+      } else {
+        where.push(`(rc.status = 'OPEN' OR (${closedConds.join(' AND ')}))`);
+      }
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const needStaffJoin = !isMD && (isLead || hasManagedTeams) && !(staffId && staffId !== 'ALL');
+
+    const [countRows] = await pool.query(
+      `SELECT COUNT(*) AS total
+       FROM reconnect_cycles rc
+       ${needStaffJoin ? 'LEFT JOIN staff_users s ON rc.staff_id = s.id' : ''}
+       ${whereSql}`,
+      params
+    );
+    const total = Number(countRows[0]?.total || 0);
+
+    const [rows] = await pool.query(
+      `SELECT
+         rc.id,
+         rc.staff_id AS staffId,
+         rc.phone_normalized AS phoneNumber,
+         rc.status,
+         rc.missed_count AS missedCount,
+         rc.attempt_count AS attemptCount,
+         rc.first_missed_at AS firstMissedAt,
+         rc.last_missed_at AS lastMissedAt,
+         rc.closed_at AS closedAt,
+         rc.closed_by_call_log_id AS closedByCallLogId
+       FROM reconnect_cycles rc
+       ${needStaffJoin ? 'LEFT JOIN staff_users s ON rc.staff_id = s.id' : ''}
+       ${whereSql}
+       ORDER BY rc.status ASC, rc.last_missed_at DESC, rc.id DESC
+       LIMIT ? OFFSET ?`,
+      [...params, limit, offset]
+    );
+
+    const cycleIds = rows.map((r) => r.id);
+    const missedByCycle = new Map();
+    if (cycleIds.length > 0) {
+      const ph = cycleIds.map(() => '?').join(', ');
+      const [missedRows] = await pool.query(
+        `SELECT id, reconnect_cycle_id AS cycleId
+         FROM staff_call_logs
+         WHERE reconnect_cycle_id IN (${ph}) AND call_type = 'MISSED'
+         ORDER BY call_timestamp ASC, id ASC`,
+        cycleIds
+      );
+      for (const mr of missedRows) {
+        if (!missedByCycle.has(mr.cycleId)) missedByCycle.set(mr.cycleId, []);
+        missedByCycle.get(mr.cycleId).push(mr.id);
+      }
+    }
+
+    const data = rows.map((r) => ({
+      ...r,
+      missedCallLogIds: missedByCycle.get(r.id) || [],
+    }));
+
+    return res.status(200).json({
+      success: true,
+      data,
+      pagination: { page, limit, total },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getTrackingStatus,
   enableTracking,
   syncCallLogs,
   getCallLogs,
   getCallLogsEmployeeSummary,
+  getReconnectCycles,
   markCallLogLogged,
   clearOldCallLogs,
 };

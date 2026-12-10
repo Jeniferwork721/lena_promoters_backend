@@ -1087,6 +1087,7 @@ async function initializeDatabase() {
         \`staff_name\` VARCHAR(150) NULL,
         \`branch_location\` VARCHAR(150) NULL,
         \`phone_number\` VARCHAR(30) NOT NULL,
+        \`phone_normalized\` VARCHAR(15) NULL,
         \`contact_name\` VARCHAR(150) NULL,
         \`call_type\` VARCHAR(20) NOT NULL DEFAULT 'UNKNOWN',
         \`duration_seconds\` INT NOT NULL DEFAULT 0,
@@ -1094,14 +1095,38 @@ async function initializeDatabase() {
         \`device_call_key\` VARCHAR(160) NOT NULL,
         \`is_added_to_entry\` TINYINT(1) NOT NULL DEFAULT 0,
         \`crm_report_id\` VARCHAR(64) NULL,
+        \`reconnect_cycle_id\` BIGINT NULL,
         \`synced_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         UNIQUE KEY \`uq_staff_device_call\` (\`staff_id\`, \`device_call_key\`),
         INDEX \`idx_call_staff_time\` (\`staff_id\`, \`call_timestamp\`),
         INDEX \`idx_call_phone_time\` (\`phone_number\`, \`call_timestamp\`),
-        INDEX \`idx_call_type_time\` (\`call_type\`, \`call_timestamp\`)
+        INDEX \`idx_call_type_time\` (\`call_type\`, \`call_timestamp\`),
+        INDEX \`ix_call_logs_staff_phone_ts\` (\`staff_id\`, \`phone_normalized\`, \`call_timestamp\`),
+        INDEX \`ix_call_logs_reconnect_cycle\` (\`reconnect_cycle_id\`)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     `);
     console.log('📞 Verified staff_call_logs table in DB');
+
+    // 16a. Reconnect Cycles Table (Missed-call reconnect tracking)
+    await connection.query(`
+      CREATE TABLE IF NOT EXISTS \`reconnect_cycles\` (
+        \`id\` BIGINT PRIMARY KEY AUTO_INCREMENT,
+        \`staff_id\` BIGINT NOT NULL,
+        \`phone_normalized\` VARCHAR(15) NOT NULL,
+        \`status\` VARCHAR(10) NOT NULL,
+        \`first_missed_at\` DATETIME NOT NULL,
+        \`last_missed_at\` DATETIME NOT NULL,
+        \`missed_count\` INT NOT NULL DEFAULT 0,
+        \`attempt_count\` INT NOT NULL DEFAULT 0,
+        \`closed_at\` DATETIME NULL,
+        \`closed_by_call_log_id\` BIGINT NULL,
+        \`open_key\` VARCHAR(40) NULL,
+        UNIQUE KEY \`ux_one_open_cycle\` (\`open_key\`),
+        INDEX \`ix_cycles_staff_status\` (\`staff_id\`, \`status\`, \`closed_at\`),
+        INDEX \`ix_cycles_staff_phone\` (\`staff_id\`, \`phone_normalized\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    `);
+    console.log('🔁 Verified reconnect_cycles table in DB');
 
     // 16b. CRM Follow-ups Table (v2.2)
     await connection.query(`
