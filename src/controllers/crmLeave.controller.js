@@ -2087,6 +2087,128 @@ async function updateFlowHierarchy(req, res, next) {
   }
 }
 
+/**
+ * 12. POST /leaves/mark-absent (HR / MD only)
+ * Marks an employee as absent on a specific date directly in the Daily Leave Roster
+ * (for sudden / unplanned absences where the employee did not apply in advance).
+ */
+async function markAbsentByHR(req, res, next) {
+  try {
+    await ensureLeaveTeamTypeColumn();
+    const callerId = req.staff?.id;
+    if (!callerId) {
+      return res.status(401).json({ success: false, message: 'Authentication required' });
+    }
+
+    const roleUpper = (req.staff?.role || '').toUpperCase();
+    const perms = parsePermissions(req.staff?.permissions);
+    const canMark = ['ADMIN', 'SUPER_ADMIN', 'MD', 'HR'].includes(roleUpper) ||
+      perms.includes('*') ||
+      perms.includes('leaves_manage');
+
+    if (!canMark) {
+      return res.status(403).json({ success: false, message: 'Only HR or MD can mark an employee absent.' });
+    }
+
+    const {
+      employeeId,
+      date,
+      sessionType = 'FULL_DAY',
+      leaveFor = 'UNPAID_LEAVE',
+      reason,
+    } = req.body || {};
+
+    if (!employeeId || !date || !/^\d{4}-\d{2}-\d{2}$/.test(String(date).trim())) {
+      return res.status(400).json({ success: false, message: 'employeeId and valid date (YYYY-MM-DD) are required.' });
+    }
+
+    const targetDate = String(date).trim();
+    const [staffRows] = await pool.query(
+      `SELECT s.id, s.employee_id as employeeCode, s.full_name as name, s.role, s.designation, s.department,
+              s.leave_team_type, s.team_id, t.lead_id
+       FROM staff_users s
+       LEFT JOIN teams t ON s.team_id = t.id
+       WHERE s.id = ? LIMIT 1`,
+      [employeeId]
+    );
+    if (staffRows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Employee not found.' });
+    }
+    const staff = staffRows[0];
+
+    const [existing] = await pool.query(
+      `SELECT id FROM leave_applications
+       WHERE employee_id = ? AND status = 'APPROVED' AND leave_for != 'PERMISSION'
+         AND period_from <= ? AND period_to >= ?
+       LIMIT 1`,
+      [staff.id, targetDate, targetDate]
+    );
+    if (existing.length > 0) {
+      return res.status(409).json({
+        success: false,
+        message: `${staff.name} already has an approved leave on ${targetDate}.`,
+      });
+    }
+
+    const leaveTeamType = resolveLeaveTeamType({
+      leave_team_type: staff.leave_team_type,
+      role: staff.role,
+      designation: staff.designation,
+    });
+    const validSession = ['FULL_DAY', 'FIRST_HALF', 'SECOND_HALF'].includes(sessionType) ? sessionType : 'FULL_DAY';
+    const numDays = validSession === 'FULL_DAY' ? 1.0 : 0.5;
+    const validLeaveFor = ['UNPAID_LEAVE', 'CASUAL_LEAVE', 'SICK_LEAVE', 'EMERGENCY_LEAVE', 'PAID_LEAVE', 'OTHER'].includes(leaveFor)
+      ? leaveFor
+      : 'UNPAID_LEAVE';
+    const finalReason = String(reason || '').trim() || 'Sudden / Unplanned Absence (Marked by HR)';
+
+    const leaveMonth = getCurrentMonthString(targetDate);
+    const usage = await computeMonthlyLeaveUsage(staff.id, leaveMonth);
+
+    const [result] = await pool.query(
+      `INSERT INTO leave_applications (
+        employee_id, employee_code, employee_name, designation, department, leave_team_type,
+        application_date, leave_for, period_from, period_to, session_type,
+        permission_hours, permission_time, number_of_days,
+        already_took_leave_count, already_took_permission_count,
+        reason, handover_person_id, handover_person_name, handover_work_details,
+        employee_signature, tl_id, tl_status, sales_head_status, doc_head_status, gm_status, hr_status,
+        hr_approved_by, hr_approved_at, hr_remarks, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, 'SKIPPED', 'SKIPPED', 'SKIPPED', 'SKIPPED', 'APPROVED', ?, NOW(), ?, 'APPROVED')`,
+      [
+        staff.id,
+        staff.employeeCode,
+        staff.name,
+        staff.designation || 'Staff',
+        staff.department || 'General',
+        leaveTeamType,
+        targetDate,
+        validLeaveFor,
+        targetDate,
+        targetDate,
+        validSession,
+        numDays,
+        usage.paidLeavesTaken,
+        usage.permissionsTaken,
+        finalReason,
+        req.staff?.fullName || req.staff?.name || 'HR',
+        staff.lead_id ? Number(staff.lead_id) : null,
+        callerId,
+        'Marked absent by HR in Daily Leave Roster',
+      ]
+    );
+
+    const [createdRows] = await pool.query('SELECT * FROM leave_applications WHERE id = ?', [result.insertId]);
+    return res.status(201).json({
+      success: true,
+      message: `${staff.name} marked absent on ${targetDate}.`,
+      data: createdRows[0] ? formatLeaveRow(createdRows[0]) : { id: result.insertId },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getLeaveQuota,
   getMonthlyLeaveSummary,
@@ -2099,4 +2221,5 @@ module.exports = {
   approveLeave,
   rejectLeave,
   cancelLeave,
+  markAbsentByHR,
 };

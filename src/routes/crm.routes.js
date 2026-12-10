@@ -129,6 +129,7 @@ router.get('/leaves/monthly-summary', crmLeave.getMonthlyLeaveSummary);
 router.get('/leaves/flow-hierarchy', crmLeave.getFlowHierarchy);
 router.patch('/employees/:id/flow-hierarchy', crmLeave.updateFlowHierarchy);
 router.post('/leaves', crmLeave.applyLeave);
+router.post('/leaves/mark-absent', crmLeave.markAbsentByHR);
 router.get('/leaves/my', crmLeave.getMyLeaves);
 router.get('/leaves', crmLeave.getLeaves);
 router.get('/leaves/:id', crmLeave.getLeaveById);
