@@ -364,9 +364,57 @@ async function getAttendanceList(req, res, next) {
   }
 }
 
+/**
+ * DELETE /api/v1/attendance/clear-old (MD / Admin / HR only)
+ * Removes test/old attendance records (optionally filtered by date or staffId).
+ */
+async function clearOldAttendance(req, res, next) {
+  try {
+    await ensureAttendanceTable();
+    const roleUpper = (req.staff?.role || '').toUpperCase();
+    const perms = Array.isArray(req.staff?.permissions)
+      ? req.staff.permissions
+      : (typeof req.staff?.permissions === 'string' ? JSON.parse(req.staff.permissions || '[]') : []);
+
+    const isAllowed = ['ADMIN', 'SUPER_ADMIN', 'MD', 'HR'].includes(roleUpper) ||
+      perms.includes('*') ||
+      perms.includes('leaves_manage');
+
+    if (!isAllowed) {
+      return res.status(403).json({ success: false, message: 'Only MD or HR can clear test attendance records.' });
+    }
+
+    const { date, staffId } = req.query;
+    const where = [];
+    const params = [];
+    if (date && /^\d{4}-\d{2}-\d{2}$/.test(String(date).trim())) {
+      where.push('attendance_date = ?');
+      params.push(String(date).trim());
+    }
+    if (staffId && staffId !== 'ALL') {
+      where.push('staff_id = ?');
+      params.push(staffId);
+    }
+
+    const sql = where.length > 0
+      ? `DELETE FROM staff_attendance WHERE ${where.join(' AND ')}`
+      : 'DELETE FROM staff_attendance';
+    const [del] = await pool.query(sql, params);
+
+    return res.status(200).json({
+      success: true,
+      deletedCount: del.affectedRows || 0,
+      message: `Cleared ${del.affectedRows || 0} attendance record(s).`,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getTodayAttendance,
   checkIn,
   checkOut,
   getAttendanceList,
+  clearOldAttendance,
 };

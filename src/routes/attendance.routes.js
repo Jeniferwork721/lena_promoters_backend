@@ -10,5 +10,6 @@ router.get('/today', attendanceController.getTodayAttendance);
 router.get('/', attendanceController.getAttendanceList);
 router.post('/check-in', upload.single('photo'), attendanceController.checkIn);
 router.post('/check-out', upload.single('photo'), attendanceController.checkOut);
+router.delete('/clear-old', attendanceController.clearOldAttendance);
 
 module.exports = router;
