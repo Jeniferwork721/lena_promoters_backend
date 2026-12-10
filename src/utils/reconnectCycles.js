@@ -165,9 +165,50 @@ async function rebuildPairsInTx(conn, pairs, minTalkSec = DEFAULT_MIN_TALK_SEC) 
 }
 
 /**
+ * Ensure phone_normalized, reconnect_cycle_id, indexes, and reconnect_cycles table exist.
+ */
+async function ensureReconnectSchema(pool) {
+  const [colPhoneNorm] = await pool.query("SHOW COLUMNS FROM `staff_call_logs` LIKE 'phone_normalized'");
+  if (colPhoneNorm.length === 0) {
+    await pool.query('ALTER TABLE `staff_call_logs` ADD COLUMN `phone_normalized` VARCHAR(15) NULL AFTER `phone_number`');
+  }
+  const [colCycleId] = await pool.query("SHOW COLUMNS FROM `staff_call_logs` LIKE 'reconnect_cycle_id'");
+  if (colCycleId.length === 0) {
+    await pool.query('ALTER TABLE `staff_call_logs` ADD COLUMN `reconnect_cycle_id` BIGINT NULL AFTER `crm_report_id`');
+  }
+  const [idxStaffPhoneTs] = await pool.query("SHOW INDEX FROM `staff_call_logs` WHERE Key_name = 'ix_call_logs_staff_phone_ts'");
+  if (idxStaffPhoneTs.length === 0) {
+    await pool.query('ALTER TABLE `staff_call_logs` ADD INDEX `ix_call_logs_staff_phone_ts` (`staff_id`, `phone_normalized`, `call_timestamp`)');
+  }
+  const [idxCycle] = await pool.query("SHOW INDEX FROM `staff_call_logs` WHERE Key_name = 'ix_call_logs_reconnect_cycle'");
+  if (idxCycle.length === 0) {
+    await pool.query('ALTER TABLE `staff_call_logs` ADD INDEX `ix_call_logs_reconnect_cycle` (`reconnect_cycle_id`)');
+  }
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS \`reconnect_cycles\` (
+      \`id\` BIGINT PRIMARY KEY AUTO_INCREMENT,
+      \`staff_id\` BIGINT NOT NULL,
+      \`phone_normalized\` VARCHAR(15) NOT NULL,
+      \`status\` VARCHAR(10) NOT NULL,
+      \`first_missed_at\` DATETIME NOT NULL,
+      \`last_missed_at\` DATETIME NOT NULL,
+      \`missed_count\` INT NOT NULL DEFAULT 0,
+      \`attempt_count\` INT NOT NULL DEFAULT 0,
+      \`closed_at\` DATETIME NULL,
+      \`closed_by_call_log_id\` BIGINT NULL,
+      \`open_key\` VARCHAR(40) NULL,
+      UNIQUE KEY \`ux_one_open_cycle\` (\`open_key\`),
+      INDEX \`ix_cycles_staff_status\` (\`staff_id\`, \`status\`, \`closed_at\`),
+      INDEX \`ix_cycles_staff_phone\` (\`staff_id\`, \`phone_normalized\`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  `);
+}
+
+/**
  * One-time backfill: populate phone_normalized for existing rows and rebuild every pair with a MISSED log.
  */
 async function backfillReconnectCycles(pool, minTalkSec = DEFAULT_MIN_TALK_SEC) {
+  await ensureReconnectSchema(pool);
   const [nullRows] = await pool.query(
     'SELECT id, phone_number FROM staff_call_logs WHERE phone_normalized IS NULL'
   );
@@ -219,6 +260,7 @@ async function backfillReconnectCycles(pool, minTalkSec = DEFAULT_MIN_TALK_SEC) 
 module.exports = {
   DEFAULT_MIN_TALK_SEC,
   normalizePhone,
+  ensureReconnectSchema,
   buildCyclesFromLogs,
   rebuildPairsInTx,
   backfillReconnectCycles,
