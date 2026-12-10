@@ -404,12 +404,14 @@ async function getCallLogs(req, res, next) {
     }
 
     if (from) {
+      const fUtc = istDayStartUtcSql(from, 0);
       baseWhere.push('cl.call_timestamp >= ?');
-      baseParams.push(`${String(from).trim()} 00:00:00`);
+      baseParams.push(fUtc || `${String(from).trim()} 00:00:00`);
     }
     if (to) {
-      baseWhere.push('cl.call_timestamp <= ?');
-      baseParams.push(`${String(to).trim()} 23:59:59`);
+      const tUtc = istDayStartUtcSql(to, 1);
+      baseWhere.push(tUtc ? 'cl.call_timestamp < ?' : 'cl.call_timestamp <= ?');
+      baseParams.push(tUtc || `${String(to).trim()} 23:59:59`);
     }
     if (q && q.trim()) {
       const term = `%${q.trim()}%`;
@@ -442,7 +444,40 @@ async function getCallLogs(req, res, next) {
       rejected: Number(summaryRows[0]?.rejected || 0),
       logged: Number(summaryRows[0]?.logged || 0),
       pending: Number(summaryRows[0]?.pending || 0),
+      reconnect: { uniqueCustomers: 0, successful: 0, pending: 0 },
     };
+
+    if (summary.missed > 0) {
+      const rcWhere = [...baseWhere, "cl.call_type IN ('MISSED', 'OUTGOING', 'INCOMING')"];
+      const [rcSlimRows] = await pool.query(
+        `SELECT
+           cl.id,
+           cl.staff_id as staffId,
+           cl.phone_number as phoneNumber,
+           cl.call_type as callType,
+           cl.duration_seconds as durationSeconds,
+           cl.call_timestamp as callTimestamp
+         FROM staff_call_logs cl
+         LEFT JOIN staff_users s ON cl.staff_id = s.id
+         WHERE ${rcWhere.join(' AND ')}`,
+        baseParams
+      );
+      const rcPhoneKey = (v) => {
+        const d = String(v || '').replace(/\D/g, '');
+        return d.length > 10 ? d.slice(-10) : d;
+      };
+      const { byStaff } = analyzeReconnects(rcSlimRows, {
+        staffKeyOf: (l) => String(l.staffId),
+        phoneKeyOf: (l) => rcPhoneKey(l.phoneNumber),
+        dayKeyOf: (l) => new Date(toEpochMs(l.callTimestamp)).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }),
+      });
+      const vals = byStaff instanceof Map ? Array.from(byStaff.values()) : Object.values(byStaff || {});
+      for (const v of vals) {
+        summary.reconnect.uniqueCustomers += Number(v.uniqueCustomers || 0);
+        summary.reconnect.successful += Number(v.successful || 0);
+        summary.reconnect.pending += Number(v.pending || 0);
+      }
+    }
 
     const listWhere = [...baseWhere];
     const listParams = [...baseParams];
@@ -765,6 +800,7 @@ async function getCallLogsEmployeeSummary(req, res, next) {
          SUM(CASE WHEN cl.call_type = 'MISSED' THEN 1 ELSE 0 END) as missed,
          SUM(CASE WHEN cl.call_type = 'REJECTED' THEN 1 ELSE 0 END) as rejected,
          SUM(CASE WHEN cl.duration_seconds > 30 THEN 1 ELSE 0 END) as over30,
+         SUM(CASE WHEN cl.duration_seconds > 30 AND cl.is_added_to_entry = 0 THEN 1 ELSE 0 END) as over30NoEntry,
          SUM(CASE WHEN cl.call_type IN ('INCOMING', 'OUTGOING') AND cl.duration_seconds = 0 THEN 1 ELSE 0 END) as zero,
          COALESCE(SUM(CASE WHEN cl.call_type NOT IN ('MISSED', 'REJECTED') THEN cl.duration_seconds ELSE 0 END), 0) as talkSec,
          SUM(CASE WHEN cl.is_added_to_entry = 1 THEN 1 ELSE 0 END) as logged,
@@ -876,7 +912,9 @@ async function getCallLogsEmployeeSummary(req, res, next) {
         pending: Number(rc.pending || 0),
         reconnected: Number(rc.successful || 0),
         over30: Number(c?.over30 || 0),
+        over30NoEntry: Number(c?.over30NoEntry || 0),
         zero: Number(c?.zero || 0),
+        pendingEntry: pendingLog,
         talkSec: Number(c?.talkSec || 0),
       };
     });

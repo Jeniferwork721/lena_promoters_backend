@@ -16,10 +16,25 @@ function analyzeReconnects(rows, { staffKeyOf, phoneKeyOf, dayKeyOf } = {}) {
   });
   const getDay = dayKeyOf || ((l) => new Date(l.callTimestamp).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }));
 
+  const toMs = (raw) => {
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    if (raw instanceof Date && !Number.isNaN(raw.getTime())) return raw.getTime();
+    const s = String(raw || '').trim();
+    if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s)) {
+      const p = Date.parse(s.replace(' ', 'T') + 'Z');
+      if (!Number.isNaN(p)) return p;
+    }
+    const p = Date.parse(s);
+    return Number.isNaN(p) ? 0 : p;
+  };
+
   const sorted = (Array.isArray(rows) ? rows.slice() : []).sort((a, b) => {
-    const ta = new Date(a.callTimestamp || 0).getTime();
-    const tb = new Date(b.callTimestamp || 0).getTime();
+    const ta = toMs(a.callTimestamp);
+    const tb = toMs(b.callTimestamp);
     if (ta !== tb) return ta - tb;
+    const ma = String(a.callType || '').toUpperCase() === 'MISSED' ? 0 : 1;
+    const mb = String(b.callType || '').toUpperCase() === 'MISSED' ? 0 : 1;
+    if (ma !== mb) return ma - mb;
     return Number(a.id || 0) - Number(b.id || 0);
   });
 
