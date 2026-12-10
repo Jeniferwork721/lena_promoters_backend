@@ -2173,7 +2173,7 @@ async function markAbsentByHR(req, res, next) {
         already_took_leave_count, already_took_permission_count,
         reason, handover_person_id, handover_person_name, handover_work_details,
         employee_signature, tl_id, tl_status, sales_head_status, doc_head_status, gm_status, hr_status,
-        hr_approved_by, hr_approved_at, hr_remarks, status
+        hr_approved_by, hr_action_at, hr_comments, status
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, 'SKIPPED', 'SKIPPED', 'SKIPPED', 'SKIPPED', 'APPROVED', ?, NOW(), ?, 'APPROVED')`,
       [
         staff.id,
