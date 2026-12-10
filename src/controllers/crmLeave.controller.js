@@ -560,11 +560,16 @@ async function applyLeave(req, res, next) {
       docHeadStatus = 'PENDING';
       initialStatus = 'PENDING_DOC_HEAD';
     } else if (!isSalesTeam) {
-      // Non-sales team starts directly at Doc Head -> GM -> HR
-      tlStatus = 'SKIPPED';
+      // Non-sales team: if employee has a Team Lead (and is not the TL themselves), start at TL -> Doc Head -> GM -> HR
       salesHeadStatus = 'SKIPPED';
       docHeadStatus = 'PENDING';
-      initialStatus = 'PENDING_DOC_HEAD';
+      if (tlId && String(tlId) !== String(callerId)) {
+        tlStatus = 'PENDING';
+        initialStatus = 'PENDING_TL';
+      } else {
+        tlStatus = 'SKIPPED';
+        initialStatus = 'PENDING_DOC_HEAD';
+      }
     } else if (isTeamLead || !tlId || String(tlId) === String(callerId)) {
       // Sales team member with no TL or is themselves a TL starts at Sales Head -> Doc Head -> GM -> HR
       tlStatus = 'SKIPPED';
@@ -1198,7 +1203,9 @@ async function approveLeave(req, res, next) {
       });
     }
 
-    // 1. STAGE 1: Team Lead (TL) Approval (Sales team -> always advances to Stage 2: Sales Head)
+    // 1. STAGE 1: Team Lead (TL) Approval
+    // Sales team -> advances to Stage 2: Sales Head
+    // Non-Sales team (sales_head_status = 'SKIPPED') -> advances directly to Stage 3: Doc Head
     if (leave.status === 'PENDING_TL') {
       const isAssignedTL = leave.tl_id && String(leave.tl_id) === String(callerId);
       const isTeamManager = leave.emp_team_id && leadTeamIds.has(Number(leave.emp_team_id));
@@ -1209,6 +1216,10 @@ async function approveLeave(req, res, next) {
         });
       }
 
+      const skipSalesHead = String(leave.leave_team_type || '').toUpperCase() === 'NON_SALES' || leave.sales_head_status === 'SKIPPED';
+      const nextStage = skipSalesHead ? 'PENDING_DOC_HEAD' : 'PENDING_SALES_HEAD';
+      const nextSalesHeadStatus = skipSalesHead ? 'SKIPPED' : 'PENDING';
+
       await pool.query(
         `UPDATE leave_applications 
          SET tl_status = 'APPROVED',
@@ -1216,15 +1227,17 @@ async function approveLeave(req, res, next) {
              tl_approved_name = ?,
              tl_comments = ?,
              tl_action_at = ?,
-             sales_head_status = 'PENDING',
-             status = 'PENDING_SALES_HEAD'
+             sales_head_status = ?,
+             status = ?
          WHERE id = ?`,
-        [callerId, callerName, comments || 'Verified by Team Lead', now, leaveId]
+        [callerId, callerName, comments || 'Verified by Team Lead', now, nextSalesHeadStatus, nextStage, leaveId]
       );
       return res.status(200).json({
         success: true,
-        message: 'Stage 1 verified by Team Lead. Forwarded to Sales Head.',
-        stage: 'PENDING_SALES_HEAD',
+        message: skipSalesHead
+          ? 'Stage 1 verified by Team Lead. Forwarded to Doc Head.'
+          : 'Stage 1 verified by Team Lead. Forwarded to Sales Head.',
+        stage: nextStage,
       });
     }
 
