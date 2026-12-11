@@ -296,7 +296,8 @@ async function getAttendanceList(req, res, next) {
       ['MD', 'ADMIN', 'SUPER_ADMIN', 'HR', 'GENERAL_MANAGER', 'IT_HEAD', 'SALES_HEAD'].includes(roleUpper) ||
       perms.includes('*') ||
       perms.includes('reports_all') ||
-      perms.includes('attendance_manage');
+      perms.includes('attendance_manage') ||
+      perms.includes('attendance');
 
     const { date, from, to, branch, staffId, mineOnly, limit = '100' } = req.query;
     const where = [];
