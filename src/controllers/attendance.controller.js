@@ -679,9 +679,202 @@ async function getAttendanceSummary(req, res, next) {
   }
 }
 
+/**
+ * GET /api/v1/attendance/monthly?month=YYYY-MM&branch=ALL
+ * Returns day-wise Present (P), Absent (A), Leave (L), Permission (PR), Sunday (S)
+ * and monthly totals per active employee.
+ */
+async function getMonthlyAttendance(req, res, next) {
+  try {
+    await ensureAttendanceTable();
+    const today = todayIstYmd();
+    const monthStr = (req.query.month && /^\d{4}-\d{2}$/.test(String(req.query.month).trim()))
+      ? String(req.query.month).trim()
+      : today.slice(0, 7);
+    const branchFilter = req.query.branch && req.query.branch !== 'ALL' ? String(req.query.branch).trim() : null;
+
+    const [yearStr, monStr] = monthStr.split('-');
+    const year = parseInt(yearStr, 10);
+    const monthNum = parseInt(monStr, 10);
+    const daysInMonth = new Date(year, monthNum, 0).getDate();
+    const monthStart = `${monthStr}-01`;
+    const monthEnd = `${monthStr}-${String(daysInMonth).padStart(2, '0')}`;
+
+    const callerId = req.staff?.id;
+    const roleUpper = String(req.staff?.role || '').toUpperCase();
+    const perms = parsePerms(req.staff?.permissions);
+    const isAllViewer =
+      callerId === 'admin-api' ||
+      ['MD', 'ADMIN', 'SUPER_ADMIN', 'HR', 'GENERAL_MANAGER', 'IT_HEAD', 'SALES_HEAD'].includes(roleUpper) ||
+      perms.includes('*') ||
+      perms.includes('reports_all') ||
+      perms.includes('attendance_manage') ||
+      perms.includes('attendance');
+
+    const staffWhere = ['is_active = 1'];
+    const staffParams = [];
+    if (branchFilter) {
+      staffWhere.push('branch_location = ?');
+      staffParams.push(branchFilter);
+    }
+
+    if (!isAllViewer && callerId) {
+      const managedTeamIds = await getManagedTeamIds(callerId);
+      const isLead = ['LEAD', 'TEAM_LEAD'].includes(roleUpper) || perms.includes('reports_own_team') || managedTeamIds.length > 0;
+      if (isLead && managedTeamIds.length > 0) {
+        const ph = managedTeamIds.map(() => '?').join(', ');
+        staffWhere.push(`(id = ? OR team_id IN (${ph}))`);
+        staffParams.push(callerId, ...managedTeamIds);
+      } else {
+        staffWhere.push('id = ?');
+        staffParams.push(callerId);
+      }
+    }
+
+    const [activeStaff] = await pool.query(
+      `SELECT id, employee_id AS employeeId, full_name AS name, COALESCE(department, '') AS department,
+              COALESCE(designation, '') AS designation,
+              COALESCE(branch_location, '') AS branch,
+              COALESCE(working_hours, '09:00 AM - 06:00 PM') AS workingHours
+       FROM staff_users
+       WHERE ${staffWhere.join(' AND ')}
+       ORDER BY full_name ASC`,
+      staffParams
+    );
+
+    const [attRows] = await pool.query(
+      `SELECT * FROM staff_attendance WHERE attendance_date BETWEEN ? AND ?`,
+      [monthStart, monthEnd]
+    );
+    const attMap = new Map();
+    for (const a of attRows) {
+      const ymd = formatYmd(a.attendance_date);
+      attMap.set(`${Number(a.staff_id)}|${ymd}`, a);
+    }
+
+    const [leaveRows] = await pool.query(
+      `SELECT employee_id AS employeeId, leave_for AS leaveFor, period_from AS periodFrom,
+              period_to AS periodTo, permission_hours AS permissionHours, permission_time AS permissionTime
+       FROM leave_applications
+       WHERE status = 'APPROVED' AND period_to >= ? AND period_from <= ?`,
+      [monthStart, monthEnd]
+    );
+
+    const leaveByStaffDay = new Map();
+    const permByStaffDay = new Map();
+    for (const l of leaveRows) {
+      const empId = Number(l.employeeId);
+      const pFrom = formatYmd(l.periodFrom);
+      const pTo = formatYmd(l.periodTo) || pFrom;
+      for (let d = 1; d <= daysInMonth; d++) {
+        const ymd = `${monthStr}-${String(d).padStart(2, '0')}`;
+        if (ymd >= pFrom && ymd <= pTo) {
+          if (String(l.leaveFor || '').toUpperCase() === 'PERMISSION') {
+            permByStaffDay.set(`${empId}|${ymd}`, {
+              hours: l.permissionHours != null ? Number(l.permissionHours) : null,
+              time: l.permissionTime || '',
+            });
+          } else {
+            leaveByStaffDay.set(`${empId}|${ymd}`, l.leaveFor || 'LEAVE');
+          }
+        }
+      }
+    }
+
+    const employees = activeStaff.map((s) => {
+      const days = {};
+      let presentDays = 0;
+      let lateDays = 0;
+      let absentDays = 0;
+      let notMarkedDays = 0;
+      let leaveDays = 0;
+      let permissionDays = 0;
+
+      for (let d = 1; d <= daysInMonth; d++) {
+        const ymd = `${monthStr}-${String(d).padStart(2, '0')}`;
+        const key = `${Number(s.id)}|${ymd}`;
+        const att = attMap.get(key);
+        const leaveType = leaveByStaffDay.get(key);
+        const perm = permByStaffDay.get(key);
+        const isFuture = ymd > today;
+        const isSunday = new Date(year, monthNum - 1, d).getDay() === 0;
+
+        if (att) {
+          const evalHours = evaluateWorkHours(s.workingHours, att.check_in_at, att.check_out_at);
+          presentDays++;
+          if (evalHours.isLate) lateDays++;
+          if (perm) permissionDays++;
+          days[d] = {
+            code: 'P',
+            isLate: evalHours.isLate,
+            lateMinutes: evalHours.lateMinutes,
+            earlyOutMinutes: evalHours.earlyOutMinutes,
+            checkInAt: att.check_in_at ? new Date(att.check_in_at).toISOString() : null,
+            checkOutAt: att.check_out_at ? new Date(att.check_out_at).toISOString() : null,
+            workingMinutes: att.working_minutes != null ? Number(att.working_minutes) : null,
+            hasPermission: Boolean(perm),
+            permissionHours: perm?.hours ?? null,
+            permissionTime: perm?.time ?? '',
+          };
+        } else if (leaveType) {
+          leaveDays++;
+          absentDays++;
+          days[d] = { code: 'L', leaveType };
+        } else if (perm) {
+          permissionDays++;
+          days[d] = {
+            code: 'PR',
+            hasPermission: true,
+            permissionHours: perm.hours,
+            permissionTime: perm.time,
+          };
+        } else if (isFuture) {
+          days[d] = { code: '-' };
+        } else if (isSunday) {
+          days[d] = { code: 'S' };
+        } else {
+          notMarkedDays++;
+          absentDays++;
+          days[d] = { code: 'A' };
+        }
+      }
+
+      return {
+        staffId: s.id,
+        employeeId: s.employeeId || '',
+        staffName: s.name || 'Staff',
+        department: s.department,
+        designation: s.designation,
+        branch: s.branch,
+        workingHours: s.workingHours || '09:00 AM - 06:00 PM',
+        presentDays,
+        lateDays,
+        absentDays,
+        notMarkedDays,
+        leaveDays,
+        permissionDays,
+        days,
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        month: monthStr,
+        daysInMonth,
+        today,
+        employees,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getTodayAttendance,
   getAttendanceSummary,
+  getMonthlyAttendance,
   checkIn,
   checkOut,
   getAttendanceList,

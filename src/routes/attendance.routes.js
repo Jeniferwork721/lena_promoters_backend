@@ -8,6 +8,7 @@ router.use(verifyStaffToken);
 
 router.get('/today', attendanceController.getTodayAttendance);
 router.get('/summary', attendanceController.getAttendanceSummary);
+router.get('/monthly', attendanceController.getMonthlyAttendance);
 router.get('/', attendanceController.getAttendanceList);
 router.post('/check-in', upload.single('photo'), attendanceController.checkIn);
 router.post('/check-out', upload.single('photo'), attendanceController.checkOut);
