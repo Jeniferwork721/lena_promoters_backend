@@ -119,8 +119,62 @@ function formatYmd(val) {
   return m ? m[1] : s;
 }
 
+function parseTimeToMinutes(str) {
+  const m = String(str || '').trim().match(/(\d{1,2}):(\d{2})(?:\s*(AM|PM))?/i);
+  if (!m) return null;
+  let hh = parseInt(m[1], 10);
+  const mm = parseInt(m[2], 10);
+  const ap = (m[3] || '').toUpperCase();
+  if (ap === 'PM' && hh < 12) hh += 12;
+  if (ap === 'AM' && hh === 12) hh = 0;
+  return hh * 60 + mm;
+}
+
+function parseWorkingHours(workingHoursStr) {
+  const parts = String(workingHoursStr || '').split(/\s*(?:-|to)\s*/i);
+  const startMin = parseTimeToMinutes(parts[0]);
+  const endMin = parseTimeToMinutes(parts[1]);
+  return {
+    startMin: startMin != null ? startMin : 9 * 60,
+    endMin: endMin != null ? endMin : 18 * 60,
+  };
+}
+
+function istMinutesOfDay(dt) {
+  if (!dt) return null;
+  const d = new Date(dt);
+  if (Number.isNaN(d.getTime())) return null;
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(d);
+  const hh = parseInt(parts.find((p) => p.type === 'hour')?.value || '0', 10) % 24;
+  const mm = parseInt(parts.find((p) => p.type === 'minute')?.value || '0', 10);
+  return hh * 60 + mm;
+}
+
+function evaluateWorkHours(workingHoursStr, checkInAt, checkOutAt) {
+  const { startMin, endMin } = parseWorkingHours(workingHoursStr);
+  const inMin = istMinutesOfDay(checkInAt);
+  const outMin = istMinutesOfDay(checkOutAt);
+  const lateMinutes = inMin != null ? Math.max(0, inMin - startMin) : 0;
+  const earlyOutMinutes = outMin != null ? Math.max(0, endMin - outMin) : 0;
+  const isLate = lateMinutes > 0;
+  return {
+    workingHours: workingHoursStr || '09:00 AM - 06:00 PM',
+    isLate,
+    lateMinutes,
+    earlyOutMinutes,
+    checkInStatus: inMin == null ? null : (isLate ? 'LATE' : 'ON_TIME'),
+    checkOutStatus: inMin == null ? null : (outMin == null ? 'WORKING' : (earlyOutMinutes > 0 ? 'EARLY_OUT' : 'COMPLETED')),
+  };
+}
+
 function formatAttendance(r) {
   if (!r) return null;
+  const evalHours = evaluateWorkHours(r.working_hours || r.workingHours, r.check_in_at, r.check_out_at);
   return {
     id: r.id,
     staffId: r.staff_id,
@@ -141,6 +195,7 @@ function formatAttendance(r) {
     workingMinutes: r.working_minutes != null ? Number(r.working_minutes) : null,
     notes: r.notes || '',
     status: r.status || 'PRESENT',
+    ...evalHours,
   };
 }
 
@@ -409,7 +464,8 @@ async function getAttendanceList(req, res, next) {
     const maxRows = Math.min(500, Math.max(1, parseInt(limit, 10) || 100));
 
     const [rows] = await pool.query(
-      `SELECT a.* FROM staff_attendance a
+      `SELECT a.*, COALESCE(s.working_hours, '09:00 AM - 06:00 PM') AS working_hours
+       FROM staff_attendance a
        LEFT JOIN staff_users s ON a.staff_id = s.id
        ${whereSql}
        ORDER BY a.attendance_date DESC, a.check_in_at DESC
@@ -484,22 +540,31 @@ async function getAttendanceSummary(req, res, next) {
     const targetDate = (req.query.date && /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date).trim()))
       ? String(req.query.date).trim()
       : todayIstYmd();
+    const branchFilter = req.query.branch && req.query.branch !== 'ALL' ? String(req.query.branch).trim() : null;
+
+    const staffWhere = ['is_active = 1'];
+    const staffParams = [];
+    if (branchFilter) {
+      staffWhere.push('branch_location = ?');
+      staffParams.push(branchFilter);
+    }
 
     const [activeStaff] = await pool.query(
       `SELECT id, employee_id AS employeeId, full_name AS name, COALESCE(department, '') AS department,
-              COALESCE(branch_location, '') AS branch
+              COALESCE(designation, '') AS designation,
+              COALESCE(branch_location, '') AS branch,
+              COALESCE(working_hours, '09:00 AM - 06:00 PM') AS workingHours
        FROM staff_users
-       WHERE is_active = 1
-       ORDER BY full_name ASC`
+       WHERE ${staffWhere.join(' AND ')}
+       ORDER BY full_name ASC`,
+      staffParams
     );
 
     const [attRows] = await pool.query(
-      `SELECT staff_id AS staffId, status, check_in_at AS checkInAt, check_out_at AS checkOutAt
-       FROM staff_attendance
-       WHERE attendance_date = ?`,
+      `SELECT * FROM staff_attendance WHERE attendance_date = ?`,
       [targetDate]
     );
-    const attByStaff = new Map(attRows.map((a) => [Number(a.staffId), a]));
+    const attByStaff = new Map(attRows.map((a) => [Number(a.staff_id), a]));
 
     const [leaveRows] = await pool.query(
       `SELECT employee_id AS employeeId, leave_for AS leaveFor
@@ -512,28 +577,85 @@ async function getAttendanceSummary(req, res, next) {
 
     const presentStaff = [];
     const absentStaff = [];
+    const roster = [];
+    let leaveCount = 0;
+    let notMarkedCount = 0;
+    let lateCount = 0;
+
     for (const s of activeStaff) {
       const att = attByStaff.get(Number(s.id));
       if (att) {
-        presentStaff.push({
-          id: s.id,
+        const evalHours = evaluateWorkHours(s.workingHours, att.check_in_at, att.check_out_at);
+        if (evalHours.isLate) lateCount++;
+        const item = {
+          id: att.id,
+          staffId: s.id,
           employeeId: s.employeeId || '',
+          staffName: s.name || 'Staff',
           name: s.name || 'Staff',
           department: s.department,
+          designation: s.designation,
           branch: s.branch,
-          status: att.status,
-        });
+          date: targetDate,
+          attendanceStatus: 'PRESENT',
+          status: att.status || 'PRESENT',
+          leaveType: null,
+          onApprovedLeave: false,
+          checkInAt: att.check_in_at ? new Date(att.check_in_at).toISOString() : null,
+          checkInPhotoUrl: att.check_in_photo_url || '',
+          checkInLat: att.check_in_lat != null ? Number(att.check_in_lat) : null,
+          checkInLng: att.check_in_lng != null ? Number(att.check_in_lng) : null,
+          checkInAddress: att.check_in_address || '',
+          checkOutAt: att.check_out_at ? new Date(att.check_out_at).toISOString() : null,
+          checkOutPhotoUrl: att.check_out_photo_url || '',
+          checkOutLat: att.check_out_lat != null ? Number(att.check_out_lat) : null,
+          checkOutLng: att.check_out_lng != null ? Number(att.check_out_lng) : null,
+          checkOutAddress: att.check_out_address || '',
+          workingMinutes: att.working_minutes != null ? Number(att.working_minutes) : null,
+          notes: att.notes || '',
+          ...evalHours,
+        };
+        presentStaff.push(item);
+        roster.push(item);
       } else {
         const leaveType = leaveByStaff.get(Number(s.id)) || null;
-        absentStaff.push({
-          id: s.id,
+        const onApprovedLeave = Boolean(leaveType);
+        if (onApprovedLeave) leaveCount++;
+        else notMarkedCount++;
+        const item = {
+          id: `staff-${s.id}`,
+          staffId: s.id,
           employeeId: s.employeeId || '',
+          staffName: s.name || 'Staff',
           name: s.name || 'Staff',
           department: s.department,
+          designation: s.designation,
           branch: s.branch,
-          onApprovedLeave: Boolean(leaveType),
+          workingHours: s.workingHours || '09:00 AM - 06:00 PM',
+          date: targetDate,
+          attendanceStatus: onApprovedLeave ? 'ON_LEAVE' : 'NOT_MARKED',
+          status: onApprovedLeave ? 'ON_LEAVE' : 'NOT_MARKED',
+          onApprovedLeave,
           leaveType,
-        });
+          checkInAt: null,
+          checkInPhotoUrl: '',
+          checkInLat: null,
+          checkInLng: null,
+          checkInAddress: '',
+          checkOutAt: null,
+          checkOutPhotoUrl: '',
+          checkOutLat: null,
+          checkOutLng: null,
+          checkOutAddress: '',
+          workingMinutes: null,
+          isLate: false,
+          lateMinutes: 0,
+          earlyOutMinutes: 0,
+          checkInStatus: null,
+          checkOutStatus: null,
+        };
+        absentStaff.push(item);
+        roster.push(item);
       }
     }
 
@@ -544,8 +666,12 @@ async function getAttendanceSummary(req, res, next) {
         total: activeStaff.length,
         present: presentStaff.length,
         absent: absentStaff.length,
+        leaveCount,
+        notMarkedCount,
+        lateCount,
         presentStaff,
         absentStaff,
+        roster,
       },
     });
   } catch (err) {
