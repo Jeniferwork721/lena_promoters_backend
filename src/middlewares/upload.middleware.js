@@ -16,7 +16,7 @@ const attendanceDir = path.join(uploadBaseDir, 'attendance');
   }
 });
 
-const ALLOWED_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.pdf', '.doc', '.docx', '.gif', '.heic', '.heif'];
+const ALLOWED_EXTS = ['.jpg', '.jpeg', '.png', '.webp', '.pdf', '.doc', '.docx', '.gif', '.heic', '.heif', '.txt', '.csv', '.xls', '.xlsx'];
 const ALLOWED_MIMES = [
   'image/jpeg',
   'image/png',
@@ -29,6 +29,10 @@ const ALLOWED_MIMES = [
   'application/pdf',
   'application/msword',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'text/plain',
+  'text/csv',
 ];
 
 // Configure disk storage

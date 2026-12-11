@@ -158,6 +158,8 @@ async function getEmployees(req, res, next) {
           s.must_change_password as mustChangePassword,
           s.is_profile_completed as isProfileCompleted,
           s.dob as dob,
+          s.date_of_joining as dateOfJoining,
+          s.salary_fixed as salaryFixed,
           s.marriage_date as marriageDate,
           s.personal_phone as personalPhone,
           s.address as address,
@@ -204,6 +206,8 @@ async function getEmployees(req, res, next) {
           s.must_change_password as mustChangePassword,
           s.is_profile_completed as isProfileCompleted,
           s.dob as dob,
+          s.date_of_joining as dateOfJoining,
+          s.salary_fixed as salaryFixed,
           s.marriage_date as marriageDate,
           s.personal_phone as personalPhone,
           s.address as address,
@@ -254,6 +258,8 @@ async function getEmployees(req, res, next) {
       isPasswordChanged: Boolean(r.hasAccount && r.plain_password && r.plain_password !== 'Lena@1234' && (!r.mustChangePassword || Number(r.mustChangePassword) === 0)),
       isProfileCompleted: Boolean(r.isProfileCompleted || (r.email && r.dob && r.phone)),
       dob: formatDateYmd(r.dob),
+      dateOfJoining: formatDateYmd(r.dateOfJoining),
+      salaryFixed: r.salaryFixed != null ? Number(r.salaryFixed) : null,
       marriageDate: formatDateYmd(r.marriageDate),
       personalPhone: r.personalPhone || null,
       address: r.address || null,
@@ -315,6 +321,10 @@ async function createEmployee(req, res, next) {
       personalPhone,
       personal_phone,
       dob,
+      dateOfJoining,
+      date_of_joining,
+      salaryFixed,
+      salary_fixed,
       aadharNo,
       aadhar_no,
       aadharDoc,
@@ -356,6 +366,13 @@ async function createEmployee(req, res, next) {
     const cleanRole = role ? role.trim().toUpperCase() : 'SALES_EXECUTIVE';
     const cleanDesignation = (designation || role || 'Sales Executive').trim();
     const cleanDepartment = (department || '').trim();
+    const cleanPersonalPhone = (personalPhone || personal_phone || '').replace(/[^0-9]/g, '') || null;
+    const cleanDob = formatDateYmd(dob) || null;
+    const cleanDoj = formatDateYmd(dateOfJoining || date_of_joining) || null;
+    const rawSal = salaryFixed !== undefined ? salaryFixed : salary_fixed;
+    const cleanSalary = rawSal !== undefined && rawSal !== null && String(rawSal).trim() !== '' && Number.isFinite(Number(rawSal))
+      ? Number(rawSal)
+      : null;
     const cleanAadharNo = (aadharNo || aadhar_no || '').trim() || null;
     const cleanAadharDoc = (aadharDoc || aadhar_doc || '').trim() || null;
     const cleanPanNo = (panNo || pan_no || '').trim().toUpperCase() || null;
@@ -446,13 +463,20 @@ async function createEmployee(req, res, next) {
       : (managedTeams ? parseJsonSafe(managedTeams, []) : []);
     const managedTeamsJson = cleanManagedTeams.length > 0 ? JSON.stringify(cleanManagedTeams) : null;
 
+    try {
+      const [dojCol] = await pool.query("SHOW COLUMNS FROM `staff_users` LIKE 'date_of_joining'");
+      if (dojCol.length === 0) {
+        await pool.query("ALTER TABLE `staff_users` ADD COLUMN `date_of_joining` DATE NULL, ADD COLUMN `salary_fixed` DECIMAL(12, 2) NULL");
+      }
+    } catch (_) {}
+
     let insertResult;
     try {
       [insertResult] = await pool.query(
         `INSERT INTO staff_users 
-         (employee_id, full_name, email, phone_number, password_hash, plain_password, branch_location, role, designation, department, permissions, team_id, managed_teams, must_change_password, working_hours, personal_email, aadhar_no, aadhar_doc, pan_no, pan_doc)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
-        [employeeId, cleanName, cleanEmail, cleanPhone, passwordHash, tempPassword, cleanBranch, cleanRole, cleanDesignation, cleanDepartment || null, permJson, targetTeamId, managedTeamsJson, cleanWorkingHours, cleanPersonalEmail, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc]
+         (employee_id, full_name, email, phone_number, password_hash, plain_password, branch_location, role, designation, department, permissions, team_id, managed_teams, must_change_password, working_hours, personal_email, personal_phone, dob, date_of_joining, salary_fixed, aadhar_no, aadhar_doc, pan_no, pan_doc)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [employeeId, cleanName, cleanEmail, cleanPhone, passwordHash, tempPassword, cleanBranch, cleanRole, cleanDesignation, cleanDepartment || null, permJson, targetTeamId, managedTeamsJson, cleanWorkingHours, cleanPersonalEmail, cleanPersonalPhone, cleanDob, cleanDoj, cleanSalary, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc]
       );
     } catch (_) {
       try {
@@ -584,6 +608,10 @@ async function getEmployeeById(req, res, next) {
           (s.password_hash IS NOT NULL AND s.password_hash != '') as hasAccount,
           s.working_hours as workingHours,
           s.personal_email as personalEmail,
+          s.personal_phone as personalPhone,
+          s.dob as dob,
+          s.date_of_joining as dateOfJoining,
+          s.salary_fixed as salaryFixed,
           s.aadhar_no as aadharNo,
           s.aadhar_doc as aadharDoc,
           s.pan_no as panNo,
@@ -619,6 +647,10 @@ async function getEmployeeById(req, res, next) {
           (s.password_hash IS NOT NULL AND s.password_hash != '') as hasAccount,
           s.working_hours as workingHours,
           s.personal_email as personalEmail,
+          s.personal_phone as personalPhone,
+          s.dob as dob,
+          s.date_of_joining as dateOfJoining,
+          s.salary_fixed as salaryFixed,
           s.aadhar_no as aadharNo,
           s.aadhar_doc as aadharDoc,
           s.pan_no as panNo,
@@ -684,6 +716,8 @@ async function getEmployeeById(req, res, next) {
         isPasswordChanged: Boolean(employee.hasAccount && employee.plain_password && employee.plain_password !== 'Lena@1234' && (!employee.mustChangePassword || Number(employee.mustChangePassword) === 0)),
         isProfileCompleted: Boolean(employee.isProfileCompleted || (employee.email && employee.dob && employee.phone)),
         dob: formatDateYmd(employee.dob),
+        dateOfJoining: formatDateYmd(employee.dateOfJoining),
+        salaryFixed: employee.salaryFixed != null ? Number(employee.salaryFixed) : null,
         marriageDate: formatDateYmd(employee.marriageDate),
         personalPhone: employee.personalPhone || null,
         address: employee.address || null,
@@ -815,6 +849,10 @@ async function updateEmployee(req, res, next) {
       personalPhone,
       personal_phone,
       dob,
+      dateOfJoining,
+      date_of_joining,
+      salaryFixed,
+      salary_fixed,
       aadharNo,
       aadhar_no,
       aadharDoc,
@@ -848,6 +886,13 @@ async function updateEmployee(req, res, next) {
     const cleanPersonalEmail = personalEmail !== undefined ? (personalEmail || '').trim() : (personal_email !== undefined ? (personal_email || '').trim() : (currentEmp.personal_email || null));
     const cleanPersonalPhone = personalPhone !== undefined ? String(personalPhone || '').replace(/[^0-9]/g, '') || null : (personal_phone !== undefined ? String(personal_phone || '').replace(/[^0-9]/g, '') || null : (currentEmp.personal_phone || null));
     const cleanDob = dob !== undefined ? (formatDateYmd(dob) || null) : (formatDateYmd(currentEmp.dob) || null);
+    const cleanDoj = (dateOfJoining !== undefined || date_of_joining !== undefined)
+      ? (formatDateYmd(dateOfJoining !== undefined ? dateOfJoining : date_of_joining) || null)
+      : (formatDateYmd(currentEmp.date_of_joining) || null);
+    const rawSal = salaryFixed !== undefined ? salaryFixed : salary_fixed;
+    const cleanSalary = rawSal !== undefined
+      ? (rawSal !== null && String(rawSal).trim() !== '' && Number.isFinite(Number(rawSal)) ? Number(rawSal) : null)
+      : (currentEmp.salary_fixed != null ? Number(currentEmp.salary_fixed) : null);
     const cleanAadharNo = aadharNo !== undefined ? (aadharNo || '').trim() : (aadhar_no !== undefined ? (aadhar_no || '').trim() : (currentEmp.aadhar_no || null));
     const cleanAadharDoc = aadharDoc !== undefined ? (aadharDoc || '').trim() : (aadhar_doc !== undefined ? (aadhar_doc || '').trim() : (currentEmp.aadhar_doc || null));
     const cleanPanNo = panNo !== undefined ? (panNo || '').trim().toUpperCase() : (pan_no !== undefined ? (pan_no || '').trim().toUpperCase() : (currentEmp.pan_no || null));
@@ -969,40 +1014,47 @@ async function updateEmployee(req, res, next) {
       }
     } catch (_) {}
 
+    try {
+      const [dojCol] = await pool.query("SHOW COLUMNS FROM `staff_users` LIKE 'date_of_joining'");
+      if (dojCol.length === 0) {
+        await pool.query("ALTER TABLE `staff_users` ADD COLUMN `date_of_joining` DATE NULL, ADD COLUMN `salary_fixed` DECIMAL(12, 2) NULL");
+      }
+    } catch (_) {}
+
     // Update staff_users
     try {
       if (hasPermUpdate && hasManagedTeamsUpdate) {
         await pool.query(`
           UPDATE staff_users 
           SET full_name = ?, phone_number = ?, email = ?, role = ?, designation = ?, department = ?, team_id = ?, branch_location = ?, permissions = ?, managed_teams = ?,
-              working_hours = ?, personal_email = ?, personal_phone = ?, dob = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
+              working_hours = ?, personal_email = ?, personal_phone = ?, dob = ?, date_of_joining = ?, salary_fixed = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
               acting_delegate_id = ?, acting_delegate_name = ?, acting_delegate_until = ?
           WHERE id = ?
-        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, permJson, managedTeamsJson, cleanWorkingHours, cleanPersonalEmail, cleanPersonalPhone, cleanDob, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
+        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, permJson, managedTeamsJson, cleanWorkingHours, cleanPersonalEmail, cleanPersonalPhone, cleanDob, cleanDoj, cleanSalary, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
       } else if (hasPermUpdate) {
         await pool.query(`
           UPDATE staff_users 
           SET full_name = ?, phone_number = ?, email = ?, role = ?, designation = ?, department = ?, team_id = ?, branch_location = ?, permissions = ?,
-              working_hours = ?, personal_email = ?, personal_phone = ?, dob = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
+              working_hours = ?, personal_email = ?, personal_phone = ?, dob = ?, date_of_joining = ?, salary_fixed = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
               acting_delegate_id = ?, acting_delegate_name = ?, acting_delegate_until = ?
           WHERE id = ?
-        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, permJson, cleanWorkingHours, cleanPersonalEmail, cleanPersonalPhone, cleanDob, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
+        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, permJson, cleanWorkingHours, cleanPersonalEmail, cleanPersonalPhone, cleanDob, cleanDoj, cleanSalary, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
       } else if (hasManagedTeamsUpdate) {
         await pool.query(`
           UPDATE staff_users 
           SET full_name = ?, phone_number = ?, email = ?, role = ?, designation = ?, department = ?, team_id = ?, branch_location = ?, managed_teams = ?,
-              working_hours = ?, personal_email = ?, personal_phone = ?, dob = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
+              working_hours = ?, personal_email = ?, personal_phone = ?, dob = ?, date_of_joining = ?, salary_fixed = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
               acting_delegate_id = ?, acting_delegate_name = ?, acting_delegate_until = ?
           WHERE id = ?
-        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, managedTeamsJson, cleanWorkingHours, cleanPersonalEmail, cleanPersonalPhone, cleanDob, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
+        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, managedTeamsJson, cleanWorkingHours, cleanPersonalEmail, cleanPersonalPhone, cleanDob, cleanDoj, cleanSalary, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
       } else {
         await pool.query(`
           UPDATE staff_users 
           SET full_name = ?, phone_number = ?, email = ?, role = ?, designation = ?, department = ?, team_id = ?, branch_location = ?,
-              working_hours = ?, personal_email = ?, personal_phone = ?, dob = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
+              working_hours = ?, personal_email = ?, personal_phone = ?, dob = ?, date_of_joining = ?, salary_fixed = ?, aadhar_no = ?, aadhar_doc = ?, pan_no = ?, pan_doc = ?,
               acting_delegate_id = ?, acting_delegate_name = ?, acting_delegate_until = ?
           WHERE id = ?
-        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, cleanWorkingHours, cleanPersonalEmail, cleanPersonalPhone, cleanDob, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
+        `, [cleanName, cleanPhone, cleanEmail, finalRole, cleanDesignation, cleanDepartment || null, finalTeamId, cleanBranch, cleanWorkingHours, cleanPersonalEmail, cleanPersonalPhone, cleanDob, cleanDoj, cleanSalary, cleanAadharNo, cleanAadharDoc, cleanPanNo, cleanPanDoc, cleanDelegateId, cleanDelegateName, cleanDelegateUntil, employeeId]);
       }
     } catch (err) {
       console.warn('updateEmployee primary UPDATE failed, falling back:', err.message);
@@ -1045,6 +1097,10 @@ async function updateEmployee(req, res, next) {
           (s.password_hash IS NOT NULL AND s.password_hash != '') as hasAccount,
           s.working_hours as workingHours,
           s.personal_email as personalEmail,
+          s.personal_phone as personalPhone,
+          s.dob as dob,
+          s.date_of_joining as dateOfJoining,
+          s.salary_fixed as salaryFixed,
           s.aadhar_no as aadharNo,
           s.aadhar_doc as aadharDoc,
           s.pan_no as panNo,
@@ -1075,6 +1131,10 @@ async function updateEmployee(req, res, next) {
           (s.password_hash IS NOT NULL AND s.password_hash != '') as hasAccount,
           s.working_hours as workingHours,
           s.personal_email as personalEmail,
+          s.personal_phone as personalPhone,
+          s.dob as dob,
+          s.date_of_joining as dateOfJoining,
+          s.salary_fixed as salaryFixed,
           s.aadhar_no as aadharNo,
           s.aadhar_doc as aadharDoc,
           s.pan_no as panNo,

@@ -905,6 +905,8 @@ async function initializeDatabase() {
       // 11b. Staff Mandatory & Optional Profile Setup Columns
       const staffProfileCols = [
         { name: 'dob', type: 'DATE NULL' },
+        { name: 'date_of_joining', type: 'DATE NULL' },
+        { name: 'salary_fixed', type: 'DECIMAL(12, 2) NULL' },
         { name: 'personal_phone', type: 'VARCHAR(25) NULL' },
         { name: 'aadhar_no', type: 'VARCHAR(25) NULL' },
         { name: 'pan_no', type: 'VARCHAR(25) NULL' },
