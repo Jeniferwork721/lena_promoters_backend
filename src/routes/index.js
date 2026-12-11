@@ -14,6 +14,11 @@ const lenaVoiceRoutes = require('./lenaVoice.routes');
 const whatsappRoutes = require('./whatsapp.routes');
 const reconnectRoutes = require('./reconnect.routes');
 const attendanceRoutes = require('./attendance.routes');
+const mediaVideoRoutes = require('./mediaVideo.routes');
+const mediaEditorRoutes = require('./mediaEditor.routes');
+const mediaUploadRoutes = require('./mediaUpload.routes');
+const mediaPerformanceRoutes = require('./mediaPerformance.routes');
+const mediaBoostRoutes = require('./mediaBoost.routes');
 const authController = require('../controllers/auth.controller');
 const { verifyStaffToken } = require('../middlewares/auth.middleware');
 
@@ -48,6 +53,11 @@ router.use('/lena-voice', lenaVoiceRoutes);
 router.use('/whatsapp', whatsappRoutes);
 router.use('/reconnects', reconnectRoutes);
 router.use('/attendance', attendanceRoutes);
+router.use('/videos', mediaVideoRoutes);
+router.use('/editor-tracker', mediaEditorRoutes);
+router.use('/media-uploads', mediaUploadRoutes);
+router.use('/post-reviews', mediaPerformanceRoutes);
+router.use('/post-boosts', mediaBoostRoutes);
 
 // Mount CRM routes both at root and /crm namespace for full compatibility
 router.use('/', crmRoutes);
