@@ -1,5 +1,66 @@
+const fs = require('fs');
+const path = require('path');
 const { pool } = require('../config/db');
 const { getManagedTeamIds } = require('../utils/teamScope');
+
+const ATTENDANCE_UPLOAD_DIR = path.join(__dirname, '..', '..', 'uploads', 'attendance');
+
+/**
+ * Deletes check-in / check-out image files older than 2 days to save server disk space,
+ * while preserving all attendance records, timestamps, addresses, and GPS coordinates.
+ */
+async function cleanupOldAttendancePhotos() {
+  try {
+    await ensureAttendanceTable();
+    const [rows] = await pool.query(
+      `SELECT id, check_in_photo_url, check_out_photo_url
+       FROM staff_attendance
+       WHERE attendance_date < DATE_SUB(CURDATE(), INTERVAL 2 DAY)
+         AND (
+           (check_in_photo_url IS NOT NULL AND check_in_photo_url != '')
+           OR (check_out_photo_url IS NOT NULL AND check_out_photo_url != '')
+         )`
+    );
+    if (rows.length === 0) return { cleanedRecords: 0, deletedFiles: 0 };
+
+    let deletedFiles = 0;
+    const ids = [];
+    for (const r of rows) {
+      ids.push(r.id);
+      for (const url of [r.check_in_photo_url, r.check_out_photo_url]) {
+        if (!url) continue;
+        const fname = String(url).split('/').pop()?.split('?')[0];
+        if (!fname) continue;
+        const fullPath = path.join(ATTENDANCE_UPLOAD_DIR, path.basename(fname));
+        try {
+          if (fs.existsSync(fullPath)) {
+            fs.unlinkSync(fullPath);
+            deletedFiles++;
+          }
+        } catch (_) {}
+      }
+    }
+
+    if (ids.length > 0) {
+      const ph = ids.map(() => '?').join(', ');
+      await pool.query(
+        `UPDATE staff_attendance SET check_in_photo_url = NULL, check_out_photo_url = NULL WHERE id IN (${ph})`,
+        ids
+      );
+    }
+    if (deletedFiles > 0) {
+      console.log(`🧹 [Attendance Cleanup] Removed ${deletedFiles} photo(s) older than 2 days across ${ids.length} record(s).`);
+    }
+    return { cleanedRecords: ids.length, deletedFiles };
+  } catch (err) {
+    console.warn('Attendance photo cleanup warning:', err.message);
+    return { cleanedRecords: 0, deletedFiles: 0 };
+  }
+}
+
+// Schedule automatic 2-day photo cleanup (15s after boot, then every 6 hours)
+setTimeout(() => { cleanupOldAttendancePhotos(); }, 15000).unref();
+setInterval(() => { cleanupOldAttendancePhotos(); }, 6 * 60 * 60 * 1000).unref();
 
 let tableEnsured = false;
 
@@ -412,10 +473,92 @@ async function clearOldAttendance(req, res, next) {
   }
 }
 
+/**
+ * GET /api/v1/attendance/summary?date=YYYY-MM-DD
+ * Returns Present / Absent / Total counts for active staff.
+ * Anyone who has not marked attendance on that date is counted as Absent.
+ */
+async function getAttendanceSummary(req, res, next) {
+  try {
+    await ensureAttendanceTable();
+    const targetDate = (req.query.date && /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date).trim()))
+      ? String(req.query.date).trim()
+      : todayIstYmd();
+
+    const [activeStaff] = await pool.query(
+      `SELECT id, employee_id AS employeeId, full_name AS name, COALESCE(department, '') AS department,
+              COALESCE(branch_location, '') AS branch
+       FROM staff_users
+       WHERE is_active = 1
+       ORDER BY full_name ASC`
+    );
+
+    const [attRows] = await pool.query(
+      `SELECT staff_id AS staffId, status, check_in_at AS checkInAt, check_out_at AS checkOutAt
+       FROM staff_attendance
+       WHERE attendance_date = ?`,
+      [targetDate]
+    );
+    const attByStaff = new Map(attRows.map((a) => [Number(a.staffId), a]));
+
+    const [leaveRows] = await pool.query(
+      `SELECT employee_id AS employeeId, leave_for AS leaveFor
+       FROM leave_applications
+       WHERE status = 'APPROVED' AND leave_for != 'PERMISSION'
+         AND period_from <= ? AND period_to >= ?`,
+      [targetDate, targetDate]
+    );
+    const leaveByStaff = new Map(leaveRows.map((l) => [Number(l.employeeId), l.leaveFor]));
+
+    const presentStaff = [];
+    const absentStaff = [];
+    for (const s of activeStaff) {
+      const att = attByStaff.get(Number(s.id));
+      if (att) {
+        presentStaff.push({
+          id: s.id,
+          employeeId: s.employeeId || '',
+          name: s.name || 'Staff',
+          department: s.department,
+          branch: s.branch,
+          status: att.status,
+        });
+      } else {
+        const leaveType = leaveByStaff.get(Number(s.id)) || null;
+        absentStaff.push({
+          id: s.id,
+          employeeId: s.employeeId || '',
+          name: s.name || 'Staff',
+          department: s.department,
+          branch: s.branch,
+          onApprovedLeave: Boolean(leaveType),
+          leaveType,
+        });
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        date: targetDate,
+        total: activeStaff.length,
+        present: presentStaff.length,
+        absent: absentStaff.length,
+        presentStaff,
+        absentStaff,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getTodayAttendance,
+  getAttendanceSummary,
   checkIn,
   checkOut,
   getAttendanceList,
   clearOldAttendance,
+  cleanupOldAttendancePhotos,
 };

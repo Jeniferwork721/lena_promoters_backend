@@ -7,6 +7,7 @@ const { verifyStaffToken } = require('../middlewares/auth.middleware');
 router.use(verifyStaffToken);
 
 router.get('/today', attendanceController.getTodayAttendance);
+router.get('/summary', attendanceController.getAttendanceSummary);
 router.get('/', attendanceController.getAttendanceList);
 router.post('/check-in', upload.single('photo'), attendanceController.checkIn);
 router.post('/check-out', upload.single('photo'), attendanceController.checkOut);
