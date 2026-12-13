@@ -136,6 +136,7 @@ router.get('/leaves/:id', crmLeave.getLeaveById);
 router.patch('/leaves/:id/approve', crmLeave.approveLeave);
 router.patch('/leaves/:id/reject', crmLeave.rejectLeave);
 router.patch('/leaves/:id/cancel', crmLeave.cancelLeave);
+router.delete('/leaves/:id', crmLeave.deleteLeave);
 
 // ==========================================================
 // 14. GATE PASSES (Official/Field Work/Emergency/Personal exit)

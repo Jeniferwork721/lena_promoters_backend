@@ -2297,6 +2297,38 @@ async function markAbsentByHR(req, res, next) {
   }
 }
 
+/**
+ * 13. DELETE /leaves/:id (HR / MD only)
+ * Removes a wrongly marked absent / leave / permission record.
+ */
+async function deleteLeave(req, res, next) {
+  try {
+    const leaveId = req.params.id;
+    const roleUpper = (req.staff?.role || '').toUpperCase();
+    const perms = parsePermissions(req.staff?.permissions);
+    const canDelete = ['ADMIN', 'SUPER_ADMIN', 'MD', 'HR'].includes(roleUpper) ||
+      perms.includes('*') ||
+      perms.includes('leaves_manage');
+
+    if (!canDelete) {
+      return res.status(403).json({ success: false, message: 'Only HR or MD can delete leave/absent records.' });
+    }
+
+    const [rows] = await pool.query('SELECT id, employee_name FROM leave_applications WHERE id = ? LIMIT 1', [leaveId]);
+    if (rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Leave / absent record not found.' });
+    }
+
+    await pool.query('DELETE FROM leave_applications WHERE id = ?', [leaveId]);
+    return res.status(200).json({
+      success: true,
+      message: `Deleted record for ${rows[0].employee_name || 'employee'}.`,
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getLeaveQuota,
   getMonthlyLeaveSummary,
@@ -2310,4 +2342,5 @@ module.exports = {
   rejectLeave,
   cancelLeave,
   markAbsentByHR,
+  deleteLeave,
 };
