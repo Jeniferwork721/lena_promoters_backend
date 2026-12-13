@@ -2151,13 +2151,13 @@ async function markAbsentByHR(req, res, next) {
     // - MULTIPLE: 1 record per selected date
     // - SINGLE: 1 record on date
     let entries = [];
-    if (mode === 'MULTIPLE' || (Array.isArray(dates) && dates.length > 0)) {
+    if (mode === 'MULTIPLE' || (mode !== 'SINGLE' && mode !== 'RANGE' && Array.isArray(dates) && dates.length > 0)) {
       const uniq = [...new Set((dates || []).map((d) => String(d || '').trim()).filter((d) => ymdRe.test(d)))].sort();
       if (uniq.length === 0) {
         return res.status(400).json({ success: false, message: 'Please pick at least one valid date.' });
       }
       entries = uniq.map((d) => ({ from: d, to: d, days: 1 }));
-    } else if (mode === 'RANGE' || (periodFrom && periodTo)) {
+    } else if (mode === 'RANGE' || (!date && periodFrom && periodTo)) {
       const from = String(periodFrom || date || '').trim();
       const to = String(periodTo || from).trim();
       if (!ymdRe.test(from) || !ymdRe.test(to) || to < from) {
