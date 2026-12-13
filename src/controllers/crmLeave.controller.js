@@ -2126,16 +2126,65 @@ async function markAbsentByHR(req, res, next) {
     const {
       employeeId,
       date,
+      dateMode = 'SINGLE',
+      periodFrom,
+      periodTo,
+      dates,
       sessionType = 'FULL_DAY',
       leaveFor = 'UNPAID_LEAVE',
+      permissionHours,
+      permissionTime,
       reason,
     } = req.body || {};
 
-    if (!employeeId || !date || !/^\d{4}-\d{2}-\d{2}$/.test(String(date).trim())) {
-      return res.status(400).json({ success: false, message: 'employeeId and valid date (YYYY-MM-DD) are required.' });
+    const ymdRe = /^\d{4}-\d{2}-\d{2}$/;
+    if (!employeeId) {
+      return res.status(400).json({ success: false, message: 'employeeId is required.' });
     }
 
-    const targetDate = String(date).trim();
+    const isPermission = String(leaveFor || '').toUpperCase() === 'PERMISSION';
+    const mode = String(dateMode || 'SINGLE').toUpperCase();
+
+    // Build list of date entries to insert:
+    // - RANGE for Leave: 1 multi-day record (periodFrom..periodTo)
+    // - RANGE for Permission: 1 record per day in range
+    // - MULTIPLE: 1 record per selected date
+    // - SINGLE: 1 record on date
+    let entries = [];
+    if (mode === 'MULTIPLE' || (Array.isArray(dates) && dates.length > 0)) {
+      const uniq = [...new Set((dates || []).map((d) => String(d || '').trim()).filter((d) => ymdRe.test(d)))].sort();
+      if (uniq.length === 0) {
+        return res.status(400).json({ success: false, message: 'Please pick at least one valid date.' });
+      }
+      entries = uniq.map((d) => ({ from: d, to: d, days: 1 }));
+    } else if (mode === 'RANGE' || (periodFrom && periodTo)) {
+      const from = String(periodFrom || date || '').trim();
+      const to = String(periodTo || from).trim();
+      if (!ymdRe.test(from) || !ymdRe.test(to) || to < from) {
+        return res.status(400).json({ success: false, message: 'Valid From and To dates are required.' });
+      }
+      const d1 = new Date(`${from}T00:00:00Z`);
+      const d2 = new Date(`${to}T00:00:00Z`);
+      const spanDays = Math.round((d2 - d1) / 86400000) + 1;
+      if (spanDays > 60) {
+        return res.status(400).json({ success: false, message: 'Date range cannot exceed 60 days.' });
+      }
+      if (isPermission) {
+        for (let i = 0; i < spanDays; i++) {
+          const cur = new Date(d1.getTime() + i * 86400000).toISOString().slice(0, 10);
+          entries.push({ from: cur, to: cur, days: 1 });
+        }
+      } else {
+        entries = [{ from, to, days: spanDays }];
+      }
+    } else {
+      const single = String(date || '').trim();
+      if (!ymdRe.test(single)) {
+        return res.status(400).json({ success: false, message: 'Valid date (YYYY-MM-DD) is required.' });
+      }
+      entries = [{ from: single, to: single, days: 1 }];
+    }
+
     const [staffRows] = await pool.query(
       `SELECT s.id, s.employee_id as employeeCode, s.full_name as name, s.role, s.designation, s.department,
               s.leave_team_type, s.team_id, t.lead_id
@@ -2149,18 +2198,26 @@ async function markAbsentByHR(req, res, next) {
     }
     const staff = staffRows[0];
 
-    const [existing] = await pool.query(
-      `SELECT id FROM leave_applications
-       WHERE employee_id = ? AND status = 'APPROVED' AND leave_for != 'PERMISSION'
-         AND period_from <= ? AND period_to >= ?
-       LIMIT 1`,
-      [staff.id, targetDate, targetDate]
-    );
-    if (existing.length > 0) {
-      return res.status(409).json({
-        success: false,
-        message: `${staff.name} already has an approved leave on ${targetDate}.`,
-      });
+    // Check overlap
+    for (const ent of entries) {
+      const [existing] = await pool.query(
+        isPermission
+          ? `SELECT id FROM leave_applications
+             WHERE employee_id = ? AND status = 'APPROVED' AND leave_for = 'PERMISSION'
+               AND period_from <= ? AND period_to >= ?
+             LIMIT 1`
+          : `SELECT id FROM leave_applications
+             WHERE employee_id = ? AND status = 'APPROVED' AND leave_for != 'PERMISSION'
+               AND period_from <= ? AND period_to >= ?
+             LIMIT 1`,
+        [staff.id, ent.to, ent.from]
+      );
+      if (existing.length > 0) {
+        return res.status(409).json({
+          success: false,
+          message: `${staff.name} already has an approved ${isPermission ? 'permission' : 'leave'} overlapping ${ent.from}${ent.to !== ent.from ? ` to ${ent.to}` : ''}.`,
+        });
+      }
     }
 
     const leaveTeamType = resolveLeaveTeamType({
@@ -2168,54 +2225,72 @@ async function markAbsentByHR(req, res, next) {
       role: staff.role,
       designation: staff.designation,
     });
-    const validSession = ['FULL_DAY', 'FIRST_HALF', 'SECOND_HALF'].includes(sessionType) ? sessionType : 'FULL_DAY';
-    const numDays = validSession === 'FULL_DAY' ? 1.0 : 0.5;
-    const validLeaveFor = ['UNPAID_LEAVE', 'CASUAL_LEAVE', 'SICK_LEAVE', 'EMERGENCY_LEAVE', 'PAID_LEAVE', 'OTHER'].includes(leaveFor)
-      ? leaveFor
-      : 'UNPAID_LEAVE';
-    const finalReason = String(reason || '').trim() || 'Sudden / Unplanned Absence (Marked by HR)';
-
-    const leaveMonth = getCurrentMonthString(targetDate);
-    const usage = await computeMonthlyLeaveUsage(staff.id, leaveMonth);
-
-    const [result] = await pool.query(
-      `INSERT INTO leave_applications (
-        employee_id, employee_code, employee_name, designation, department, leave_team_type,
-        application_date, leave_for, period_from, period_to, session_type,
-        permission_hours, permission_time, number_of_days,
-        already_took_leave_count, already_took_permission_count,
-        reason, handover_person_id, handover_person_name, handover_work_details,
-        employee_signature, tl_id, tl_status, sales_head_status, doc_head_status, gm_status, hr_status,
-        hr_approved_by, hr_action_at, hr_comments, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, 'SKIPPED', 'SKIPPED', 'SKIPPED', 'SKIPPED', 'APPROVED', ?, NOW(), ?, 'APPROVED')`,
-      [
-        staff.id,
-        staff.employeeCode,
-        staff.name,
-        staff.designation || 'Staff',
-        staff.department || 'General',
-        leaveTeamType,
-        targetDate,
-        validLeaveFor,
-        targetDate,
-        targetDate,
-        validSession,
-        numDays,
-        usage.paidLeavesTaken,
-        usage.permissionsTaken,
-        finalReason,
-        req.staff?.fullName || req.staff?.name || 'HR',
-        staff.lead_id ? Number(staff.lead_id) : null,
-        callerId,
-        'Marked absent by HR in Daily Leave Roster',
-      ]
+    const validSession = isPermission
+      ? 'FULL_DAY'
+      : (['FULL_DAY', 'FIRST_HALF', 'SECOND_HALF'].includes(sessionType) ? sessionType : 'FULL_DAY');
+    const validLeaveFor = isPermission
+      ? 'PERMISSION'
+      : (['UNPAID_LEAVE', 'CASUAL_LEAVE', 'SICK_LEAVE', 'EMERGENCY_LEAVE', 'PAID_LEAVE', 'OTHER'].includes(leaveFor)
+        ? leaveFor
+        : 'UNPAID_LEAVE');
+    const permHrs = isPermission ? (Number(permissionHours) > 0 ? Number(permissionHours) : 2.0) : null;
+    const permTimeStr = isPermission ? (String(permissionTime || '').trim() || null) : null;
+    const finalReason = String(reason || '').trim() || (
+      isPermission
+        ? 'Unannounced Permission (Marked by HR)'
+        : 'Sudden / Unplanned Absence (Marked by HR)'
     );
 
-    const [createdRows] = await pool.query('SELECT * FROM leave_applications WHERE id = ?', [result.insertId]);
+    const createdIds = [];
+    for (const ent of entries) {
+      const numDays = isPermission ? 0.0 : (validSession === 'FULL_DAY' ? ent.days : ent.days * 0.5);
+      const leaveMonth = getCurrentMonthString(ent.from);
+      const usage = await computeMonthlyLeaveUsage(staff.id, leaveMonth);
+
+      const [result] = await pool.query(
+        `INSERT INTO leave_applications (
+          employee_id, employee_code, employee_name, designation, department, leave_team_type,
+          application_date, leave_for, period_from, period_to, session_type,
+          permission_hours, permission_time, number_of_days,
+          already_took_leave_count, already_took_permission_count,
+          reason, handover_person_id, handover_person_name, handover_work_details,
+          employee_signature, tl_id, tl_status, sales_head_status, doc_head_status, gm_status, hr_status,
+          hr_approved_by, hr_action_at, hr_comments, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, 'SKIPPED', 'SKIPPED', 'SKIPPED', 'SKIPPED', 'APPROVED', ?, NOW(), ?, 'APPROVED')`,
+        [
+          staff.id,
+          staff.employeeCode,
+          staff.name,
+          staff.designation || 'Staff',
+          staff.department || 'General',
+          leaveTeamType,
+          ent.from,
+          validLeaveFor,
+          ent.from,
+          ent.to,
+          validSession,
+          permHrs,
+          permTimeStr,
+          numDays,
+          usage.paidLeavesTaken,
+          usage.permissionsTaken,
+          finalReason,
+          req.staff?.fullName || req.staff?.name || 'HR',
+          staff.lead_id ? Number(staff.lead_id) : null,
+          callerId,
+          isPermission ? 'Unannounced permission marked by HR' : 'Marked absent by HR in Daily Leave Roster',
+        ]
+      );
+      createdIds.push(result.insertId);
+    }
+
+    const [createdRows] = await pool.query('SELECT * FROM leave_applications WHERE id = ?', [createdIds[0]]);
     return res.status(201).json({
       success: true,
-      message: `${staff.name} marked absent on ${targetDate}.`,
-      data: createdRows[0] ? formatLeaveRow(createdRows[0]) : { id: result.insertId },
+      message: isPermission
+        ? `${staff.name} permission marked (${entries.length} day${entries.length > 1 ? 's' : ''}).`
+        : `${staff.name} marked absent (${entries.length === 1 && entries[0].from === entries[0].to ? entries[0].from : `${entries.length} entry/range`}).`,
+      data: createdRows[0] ? formatLeaveRow(createdRows[0]) : { id: createdIds[0] },
     });
   } catch (err) {
     next(err);
