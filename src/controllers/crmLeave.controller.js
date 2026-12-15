@@ -429,6 +429,20 @@ async function applyLeave(req, res, next) {
       });
     }
 
+    const leaveForUpper = String(leaveFor || '').toUpperCase().trim();
+    if (['PAID', 'PAID_LEAVE', 'CASUAL', 'CASUAL_LEAVE'].includes(leaveForUpper)) {
+      const todayIst = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+      const minDateObj = new Date(`${todayIst}T00:00:00Z`);
+      minDateObj.setUTCDate(minDateObj.getUTCDate() + 2);
+      const minAdvanceDate = minDateObj.toISOString().slice(0, 10);
+      if (String(periodFrom).trim() < minAdvanceDate) {
+        return res.status(400).json({
+          success: false,
+          message: `Paid / Casual leave must be applied at least 2 days in advance (from ${minAdvanceDate}). Use Emergency or Sick leave for today or tomorrow.`,
+        });
+      }
+    }
+
     const applicationDate = new Date().toISOString().slice(0, 10);
     const toDate = periodTo || periodFrom;
     const leaveMonth = getCurrentMonthString(periodFrom);
@@ -2230,7 +2244,7 @@ async function markAbsentByHR(req, res, next) {
       : (['FULL_DAY', 'FIRST_HALF', 'SECOND_HALF'].includes(sessionType) ? sessionType : 'FULL_DAY');
     const validLeaveFor = isPermission
       ? 'PERMISSION'
-      : (['UNPAID_LEAVE', 'CASUAL_LEAVE', 'SICK_LEAVE', 'EMERGENCY_LEAVE', 'PAID_LEAVE', 'OTHER'].includes(leaveFor)
+      : (['UNPAID_LEAVE', 'CASUAL_LEAVE', 'SICK_LEAVE', 'EMERGENCY_LEAVE', 'PAID_LEAVE', 'COMPENSATION_LEAVE', 'COMPENSATION', 'OTHER'].includes(leaveFor)
         ? leaveFor
         : 'UNPAID_LEAVE');
     const permHrs = isPermission ? (Number(permissionHours) > 0 ? Number(permissionHours) : 2.0) : null;
