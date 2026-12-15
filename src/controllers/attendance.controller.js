@@ -84,6 +84,14 @@ async function ensureAttendanceTable() {
       check_out_lat DECIMAL(10, 7) NULL,
       check_out_lng DECIMAL(10, 7) NULL,
       check_out_address VARCHAR(255) NULL,
+      lunch_out_at DATETIME NULL,
+      lunch_out_lat DECIMAL(10, 7) NULL,
+      lunch_out_lng DECIMAL(10, 7) NULL,
+      lunch_out_address VARCHAR(255) NULL,
+      lunch_in_at DATETIME NULL,
+      lunch_in_lat DECIMAL(10, 7) NULL,
+      lunch_in_lng DECIMAL(10, 7) NULL,
+      lunch_in_address VARCHAR(255) NULL,
       working_minutes INT NULL,
       notes VARCHAR(300) NULL,
       status ENUM('PRESENT', 'CHECKED_OUT') NOT NULL DEFAULT 'PRESENT',
@@ -94,6 +102,24 @@ async function ensureAttendanceTable() {
       INDEX idx_att_branch (branch_location)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
+  const lunchCols = [
+    ['lunch_out_at', 'DATETIME NULL AFTER check_out_address'],
+    ['lunch_out_lat', 'DECIMAL(10, 7) NULL AFTER lunch_out_at'],
+    ['lunch_out_lng', 'DECIMAL(10, 7) NULL AFTER lunch_out_lat'],
+    ['lunch_out_address', 'VARCHAR(255) NULL AFTER lunch_out_lng'],
+    ['lunch_in_at', 'DATETIME NULL AFTER lunch_out_address'],
+    ['lunch_in_lat', 'DECIMAL(10, 7) NULL AFTER lunch_in_at'],
+    ['lunch_in_lng', 'DECIMAL(10, 7) NULL AFTER lunch_in_lat'],
+    ['lunch_in_address', 'VARCHAR(255) NULL AFTER lunch_in_lng'],
+  ];
+  for (const [col, def] of lunchCols) {
+    try {
+      const [cols] = await pool.query(`SHOW COLUMNS FROM staff_attendance LIKE ?`, [col]);
+      if (cols.length === 0) {
+        await pool.query(`ALTER TABLE staff_attendance ADD COLUMN \`${col}\` ${def}`);
+      }
+    } catch (_) {}
+  }
   tableEnsured = true;
 }
 
@@ -192,6 +218,17 @@ function formatAttendance(r) {
     checkOutLat: r.check_out_lat != null ? Number(r.check_out_lat) : null,
     checkOutLng: r.check_out_lng != null ? Number(r.check_out_lng) : null,
     checkOutAddress: r.check_out_address || '',
+    lunchOutAt: r.lunch_out_at ? new Date(r.lunch_out_at).toISOString() : null,
+    lunchOutLat: r.lunch_out_lat != null ? Number(r.lunch_out_lat) : null,
+    lunchOutLng: r.lunch_out_lng != null ? Number(r.lunch_out_lng) : null,
+    lunchOutAddress: r.lunch_out_address || '',
+    lunchInAt: r.lunch_in_at ? new Date(r.lunch_in_at).toISOString() : null,
+    lunchInLat: r.lunch_in_lat != null ? Number(r.lunch_in_lat) : null,
+    lunchInLng: r.lunch_in_lng != null ? Number(r.lunch_in_lng) : null,
+    lunchInAddress: r.lunch_in_address || '',
+    lunchMinutes: (r.lunch_out_at && r.lunch_in_at)
+      ? Math.max(0, Math.round((new Date(r.lunch_in_at) - new Date(r.lunch_out_at)) / 60000))
+      : null,
     workingMinutes: r.working_minutes != null ? Number(r.working_minutes) : null,
     notes: r.notes || '',
     status: r.status || 'PRESENT',
@@ -603,6 +640,17 @@ async function getAttendanceSummary(req, res, next) {
           onApprovedLeave: false,
           checkInAt: att.check_in_at ? new Date(att.check_in_at).toISOString() : null,
           checkInPhotoUrl: att.check_in_photo_url || '',
+          lunchOutAt: att.lunch_out_at ? new Date(att.lunch_out_at).toISOString() : null,
+          lunchOutLat: att.lunch_out_lat != null ? Number(att.lunch_out_lat) : null,
+          lunchOutLng: att.lunch_out_lng != null ? Number(att.lunch_out_lng) : null,
+          lunchOutAddress: att.lunch_out_address || '',
+          lunchInAt: att.lunch_in_at ? new Date(att.lunch_in_at).toISOString() : null,
+          lunchInLat: att.lunch_in_lat != null ? Number(att.lunch_in_lat) : null,
+          lunchInLng: att.lunch_in_lng != null ? Number(att.lunch_in_lng) : null,
+          lunchInAddress: att.lunch_in_address || '',
+          lunchMinutes: (att.lunch_out_at && att.lunch_in_at)
+            ? Math.max(0, Math.round((new Date(att.lunch_in_at) - new Date(att.lunch_out_at)) / 60000))
+            : null,
           checkInLat: att.check_in_lat != null ? Number(att.check_in_lat) : null,
           checkInLng: att.check_in_lng != null ? Number(att.check_in_lng) : null,
           checkInAddress: att.check_in_address || '',
@@ -871,12 +919,124 @@ async function getMonthlyAttendance(req, res, next) {
   }
 }
 
+/**
+ * POST /api/v1/attendance/lunch-out
+ * Optional: marks lunch out with GPS location & server timestamp (no photo/blink required).
+ */
+async function lunchOut(req, res, next) {
+  try {
+    await ensureAttendanceTable();
+    const staffId = req.staff?.id;
+    if (!staffId) return res.status(401).json({ success: false, message: 'Authentication required' });
+
+    const lat = req.body?.lat != null ? Number(req.body.lat) : null;
+    const lng = req.body?.lng != null ? Number(req.body.lng) : null;
+    const address = String(req.body?.address || '').trim().slice(0, 255) || null;
+
+    if (lat == null || lng == null || Number.isNaN(lat) || Number.isNaN(lng)) {
+      return res.status(400).json({ success: false, message: 'Valid GPS location (lat, lng) is required.' });
+    }
+
+    const today = todayIstYmd();
+    const [existing] = await pool.query(
+      'SELECT * FROM staff_attendance WHERE staff_id = ? AND attendance_date = ? LIMIT 1',
+      [staffId, today]
+    );
+    if (existing.length === 0 || !existing[0].check_in_at) {
+      return res.status(400).json({ success: false, message: 'Please check in first before marking lunch out.' });
+    }
+    if (existing[0].check_out_at) {
+      return res.status(400).json({ success: false, message: 'You have already checked out today.' });
+    }
+    if (existing[0].lunch_out_at) {
+      return res.status(409).json({
+        success: false,
+        message: 'Lunch out is already marked today.',
+        data: formatAttendance(existing[0]),
+      });
+    }
+
+    await pool.query(
+      `UPDATE staff_attendance
+       SET lunch_out_at = NOW(), lunch_out_lat = ?, lunch_out_lng = ?, lunch_out_address = ?
+       WHERE id = ?`,
+      [lat, lng, address, existing[0].id]
+    );
+
+    const [updated] = await pool.query('SELECT * FROM staff_attendance WHERE id = ? LIMIT 1', [existing[0].id]);
+    return res.status(200).json({
+      success: true,
+      message: 'Lunch out marked!',
+      data: formatAttendance(updated[0]),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /api/v1/attendance/lunch-in
+ * Optional: marks lunch in with GPS location & server timestamp (no photo/blink required).
+ */
+async function lunchIn(req, res, next) {
+  try {
+    await ensureAttendanceTable();
+    const staffId = req.staff?.id;
+    if (!staffId) return res.status(401).json({ success: false, message: 'Authentication required' });
+
+    const lat = req.body?.lat != null ? Number(req.body.lat) : null;
+    const lng = req.body?.lng != null ? Number(req.body.lng) : null;
+    const address = String(req.body?.address || '').trim().slice(0, 255) || null;
+
+    if (lat == null || lng == null || Number.isNaN(lat) || Number.isNaN(lng)) {
+      return res.status(400).json({ success: false, message: 'Valid GPS location (lat, lng) is required.' });
+    }
+
+    const today = todayIstYmd();
+    const [existing] = await pool.query(
+      'SELECT * FROM staff_attendance WHERE staff_id = ? AND attendance_date = ? LIMIT 1',
+      [staffId, today]
+    );
+    if (existing.length === 0 || !existing[0].lunch_out_at) {
+      return res.status(400).json({ success: false, message: 'Please mark lunch out first.' });
+    }
+    if (existing[0].check_out_at) {
+      return res.status(400).json({ success: false, message: 'You have already checked out today.' });
+    }
+    if (existing[0].lunch_in_at) {
+      return res.status(409).json({
+        success: false,
+        message: 'Lunch in is already marked today.',
+        data: formatAttendance(existing[0]),
+      });
+    }
+
+    await pool.query(
+      `UPDATE staff_attendance
+       SET lunch_in_at = NOW(), lunch_in_lat = ?, lunch_in_lng = ?, lunch_in_address = ?
+       WHERE id = ?`,
+      [lat, lng, address, existing[0].id]
+    );
+
+    const [updated] = await pool.query('SELECT * FROM staff_attendance WHERE id = ? LIMIT 1', [existing[0].id]);
+    return res.status(200).json({
+      success: true,
+      message: 'Lunch in marked!',
+      data: formatAttendance(updated[0]),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   getTodayAttendance,
   getAttendanceSummary,
   getMonthlyAttendance,
   checkIn,
   checkOut,
+  lunchOut,
+  lunchIn,
   getAttendanceList,
   clearOldAttendance,
   cleanupOldAttendancePhotos,

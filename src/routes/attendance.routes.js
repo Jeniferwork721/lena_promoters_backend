@@ -12,6 +12,8 @@ router.get('/monthly', attendanceController.getMonthlyAttendance);
 router.get('/', attendanceController.getAttendanceList);
 router.post('/check-in', upload.single('photo'), attendanceController.checkIn);
 router.post('/check-out', upload.single('photo'), attendanceController.checkOut);
+router.post('/lunch-out', attendanceController.lunchOut);
+router.post('/lunch-in', attendanceController.lunchIn);
 router.delete('/clear-old', attendanceController.clearOldAttendance);
 
 module.exports = router;
