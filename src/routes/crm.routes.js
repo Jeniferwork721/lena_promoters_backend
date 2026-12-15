@@ -17,6 +17,7 @@ const crmGatePass = require('../controllers/crmGatePass.controller');
 const crmVisitor = require('../controllers/crmVisitor.controller');
 const crmFollowup = require('../controllers/crmFollowup.controller');
 const crmCandidate = require('../controllers/crmCandidate.controller');
+const crmEmployeeLead = require('../controllers/crmEmployeeLead.controller');
 const whatsappController = require('../controllers/whatsapp.controller');
 const authController = require('../controllers/auth.controller');
 
@@ -181,6 +182,10 @@ router.post('/hr-candidates', crmCandidate.createCandidate);
 router.get('/hr-candidates', crmCandidate.getCandidates);
 router.patch('/hr-candidates/:id', crmCandidate.updateCandidate);
 router.delete('/hr-candidates/:id', crmCandidate.deleteCandidate);
+
+// 18b. EMPLOYEE LEAD SOURCE (Field Lead Entry by Staff -> Management Oversight)
+router.post('/employee-leads', crmEmployeeLead.createEmployeeLead);
+router.get('/employee-leads', crmEmployeeLead.getEmployeeLeads);
 
 // ==========================================================
 // 18. WHATSAPP ASKEVA INTEGRATION (Jenifer only)
