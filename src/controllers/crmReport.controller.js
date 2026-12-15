@@ -425,7 +425,8 @@ async function getReports(req, res, next) {
     const callerId = req.staff?.id;
 
     const page = Math.max(1, parseInt(req.query.page || '1', 10));
-    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || '100', 10)));
+    const maxLimit = req.query.employeeId ? 1000 : 200;
+    const limit = Math.min(maxLimit, Math.max(1, parseInt(req.query.limit || '100', 10)));
     const offset = (page - 1) * limit;
 
     const {
