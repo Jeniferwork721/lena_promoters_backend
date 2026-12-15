@@ -444,7 +444,13 @@ async function applyLeave(req, res, next) {
     }
 
     const applicationDate = new Date().toISOString().slice(0, 10);
-    const toDate = periodTo || periodFrom;
+    const toDate = periodFrom;
+    if (periodTo && String(periodTo).trim() !== String(periodFrom).trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Leave can only be applied for a single day at a time.',
+      });
+    }
     const leaveMonth = getCurrentMonthString(periodFrom);
 
     // Calculate current usage
