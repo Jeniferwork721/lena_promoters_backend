@@ -35,12 +35,14 @@ function getMediaPermissions(staff = {}) {
   const isFullAll = isMD || isMediaDept;
 
   const isEditorJob = desigLower.includes('editor') || LANGUAGE_REVIEWERS_LOWER.has(nameLower);
+  const isVideoEditorOnly = desigLower.includes('editor') && !isMD && !perms.includes('editor_final_approve') && !perms.includes('editor_view');
 
   return {
     staffId: staff.id ? Number(staff.id) : null,
     staffName: String(staff.fullName || staff.name || 'Staff').trim(),
     isMD,
     isFullAll,
+    isVideoEditorOnly,
     canManageVideos: isFullAll || perms.includes('videos_manage'),
     canViewVideos: isFullAll || perms.includes('videos_manage') || perms.includes('videos_view'),
     isVideosViewOnly: !isFullAll && !perms.includes('videos_manage') && perms.includes('videos_view'),
@@ -172,6 +174,8 @@ async function ensureMediaTables() {
       footage_received_at VARCHAR(24) NULL,
       assets_at VARCHAR(24) NULL,
       editing_completed_at VARCHAR(24) NULL,
+      assets_used_json TEXT NULL,
+      quality_check_json TEXT NULL,
       round INT NOT NULL DEFAULT 1,
       review_status ENUM('PENDING', 'APPROVED', 'REJECTED') NOT NULL DEFAULT 'PENDING',
       review_by_id INT NULL,
@@ -314,6 +318,21 @@ async function ensureMediaTables() {
       CONSTRAINT fk_pb_review FOREIGN KEY (review_id) REFERENCES post_reviews(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
+
+  // Ensure newer columns exist on existing tables
+  const migrations = [
+    ['videos', 'quality_check_json', 'TEXT NULL'],
+    ['editor_tracker', 'assets_used_json', 'TEXT NULL'],
+    ['editor_tracker', 'quality_check_json', 'TEXT NULL'],
+  ];
+  for (const [tbl, col, def] of migrations) {
+    try {
+      const [cols] = await pool.query(`SHOW COLUMNS FROM \`${tbl}\` LIKE ?`, [col]);
+      if (cols.length === 0) {
+        await pool.query(`ALTER TABLE \`${tbl}\` ADD COLUMN \`${col}\` ${def}`);
+      }
+    } catch (_) {}
+  }
 
   // Backfill editor_tracker for any existing DELIVERED videos
   const [missingDelivered] = await pool.query(`

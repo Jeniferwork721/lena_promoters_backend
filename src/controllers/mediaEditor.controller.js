@@ -86,13 +86,38 @@ function computeStageAndDelay(tracker, correctionsMap, langList) {
   return { stage, lateMins };
 }
 
+function parseJsonSafe(raw, fallback) {
+  if (!raw) return fallback;
+  if (typeof raw === 'object') return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+function isQualityCheckApproved(qc) {
+  if (!qc || typeof qc !== 'object') return false;
+  return ['video', 'audio', 'resolution', 'lighting', 'background'].every(
+    (k) => String(qc[k] || '').toUpperCase() === 'GOOD'
+  );
+}
+
+function isOwnEditorVideo(item, perms) {
+  if (!item || !perms) return false;
+  const matchId = perms.staffId != null && item.editorId && String(item.editorId) === String(perms.staffId);
+  const matchName = perms.staffName && item.editorName && item.editorName.trim().toLowerCase() === perms.staffName.trim().toLowerCase();
+  return Boolean(matchId || matchName);
+}
+
 async function fetchHydratedTrackers(whereSql = '', params = []) {
   const [rows] = await pool.query(
-    `SELECT et.*, v.topic, v.branch_code, v.shooting_location, v.videographer_name, v.appearing_employee_name
+    `SELECT et.*, v.topic, v.branch_code, v.shooting_location, v.videographer_name, v.appearing_employee_name,
+            v.assigned_employee_id, v.assigned_employee_name
      FROM editor_tracker et
      INNER JOIN videos v ON et.video_id = v.video_id
      ${whereSql}
-     ORDER BY et.updated_at DESC, et.video_id DESC`,
+     ORDER BY COALESCE(et.footage_received_at, '') DESC, et.video_id DESC`,
     params
   );
   if (rows.length === 0) return [];
@@ -169,6 +194,11 @@ async function fetchHydratedTrackers(whereSql = '', params = []) {
           ? 'REWORK'
           : 'PENDING';
 
+    const assetsUsed = parseJsonSafe(r.assets_used_json, []);
+    const qualityCheck = parseJsonSafe(r.quality_check_json, null);
+    const resolvedEditorId = r.editor_id != null ? String(r.editor_id) : (r.assigned_employee_id != null ? String(r.assigned_employee_id) : '');
+    const resolvedEditorName = r.editor_name || r.assigned_employee_name || '';
+
     return {
       videoId: r.video_id,
       topic: r.topic || '',
@@ -176,11 +206,13 @@ async function fetchHydratedTrackers(whereSql = '', params = []) {
       shootingLocation: r.shooting_location || '',
       videographerName: r.videographer_name || '',
       appearingEmployeeName: r.appearing_employee_name || '',
-      editorId: r.editor_id != null ? String(r.editor_id) : '',
-      editorName: r.editor_name || '',
+      editorId: resolvedEditorId,
+      editorName: resolvedEditorName,
       footageReceivedAt: r.footage_received_at || '',
       assetsAt: r.assets_at || '',
       editingCompletedAt: r.editing_completed_at || '',
+      assetsUsed: Array.isArray(assetsUsed) ? assetsUsed : [],
+      qualityCheck,
       corrections,
       language,
       review: {
@@ -194,11 +226,21 @@ async function fetchHydratedTrackers(whereSql = '', params = []) {
       stage,
       statusGroup,
       lateMins,
+      createdAt: r.created_at || '',
+      updatedAt: r.updated_at || '',
     };
   });
 }
 
-function matchesEditorSearchAndEmp(item, q, employeeId, employeeName, delayed) {
+function matchesEditorSearchAndEmp(item, q, employeeId, employeeName, delayed, from, to) {
+  if (from) {
+    const fDate = String(item.footageReceivedAt || '').slice(0, 10);
+    if (!fDate || fDate < String(from).trim()) return false;
+  }
+  if (to) {
+    const fDate = String(item.footageReceivedAt || '').slice(0, 10);
+    if (!fDate || fDate > String(to).trim()) return false;
+  }
   if (delayed === '1' || delayed === 'true') {
     if (item.lateMins <= 0) return false;
   }
@@ -259,11 +301,12 @@ async function listEditorTrackers(req, res, next) {
 
     const page = Math.max(1, parseInt(req.query.page || '1', 10));
     const limit = Math.min(200, Math.max(1, parseInt(req.query.limit || '25', 10)));
-    const { q, stage, status, employeeId, employeeName, delayed } = req.query;
+    const { q, stage, status, employeeId, employeeName, delayed, from, to } = req.query;
 
     const all = await fetchHydratedTrackers();
     const filtered = all.filter((item) => {
-      if (!matchesEditorSearchAndEmp(item, q, employeeId, employeeName, delayed)) return false;
+      if (perms.isVideoEditorOnly && !isOwnEditorVideo(item, perms)) return false;
+      if (!matchesEditorSearchAndEmp(item, q, employeeId, employeeName, delayed, from, to)) return false;
       if (!matchesStageFilter(item.stage, stage)) return false;
       if (status && status.toUpperCase() !== 'ALL' && item.statusGroup !== status.toUpperCase()) return false;
       return true;
@@ -287,9 +330,12 @@ async function getEditorSummary(req, res, next) {
       return res.status(403).json({ success: false, message: 'You do not have permission to view Editor Tracker summary.' });
     }
 
-    const { q, employeeId, employeeName, delayed } = req.query;
+    const { q, employeeId, employeeName, delayed, from, to } = req.query;
     const all = await fetchHydratedTrackers();
-    const base = all.filter((item) => matchesEditorSearchAndEmp(item, q, employeeId, employeeName, delayed));
+    const base = all.filter((item) => {
+      if (perms.isVideoEditorOnly && !isOwnEditorVideo(item, perms)) return false;
+      return matchesEditorSearchAndEmp(item, q, employeeId, employeeName, delayed, from, to);
+    });
 
     const summary = {
       total: base.length,
@@ -327,8 +373,67 @@ async function getEditorTrackerById(req, res, next) {
     if (items.length === 0) {
       return res.status(404).json({ success: false, message: `Editor tracker not found for ${videoId}.` });
     }
+    if (perms.isVideoEditorOnly && !isOwnEditorVideo(items[0], perms)) {
+      return res.status(403).json({ success: false, message: 'You do not have permission to view another editor\'s video.' });
+    }
     const { statusGroup, ...item } = items[0];
     return res.status(200).json({ success: true, data: item });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateQualityCheck(req, res, next) {
+  try {
+    await ensureMediaTables();
+    const perms = getMediaPermissions(req.staff);
+    if (!perms.canManageEditor) {
+      return res.status(403).json({ success: false, message: 'You do not have permission to update quality check.' });
+    }
+
+    const videoId = decodeURIComponent(req.params.videoId || '').trim();
+    const items = await fetchHydratedTrackers('WHERE et.video_id = ?', [videoId]);
+    if (items.length === 0) {
+      return res.status(404).json({ success: false, message: `Editor tracker not found for ${videoId}.` });
+    }
+    const current = items[0];
+    if (perms.isVideoEditorOnly && !isOwnEditorVideo(current, perms)) {
+      return res.status(403).json({ success: false, message: 'You do not have permission to update another editor\'s video.' });
+    }
+    if (current.stage === 'APPROVED') {
+      return res.status(400).json({ success: false, message: 'Approved videos cannot be edited.' });
+    }
+
+    const { video, audio, resolution, lighting, background, remarks = '', checkedByName, checkedAt } = req.body || {};
+    const fields = { video, audio, resolution, lighting, background };
+    for (const [k, v] of Object.entries(fields)) {
+      const val = String(v || '').toUpperCase().trim();
+      if (!['GOOD', 'FIX'].includes(val)) {
+        return res.status(400).json({ success: false, message: `Quality check field "${k}" must be GOOD or FIX.` });
+      }
+      fields[k] = val;
+    }
+
+    const qcPayload = {
+      ...fields,
+      remarks: String(remarks || '').trim(),
+      checkedByName: String(checkedByName || perms.staffName || '').trim(),
+      checkedAt: checkedAt || new Date().toISOString(),
+    };
+    const qcJson = JSON.stringify(qcPayload);
+    const qcStatusText = isQualityCheckApproved(qcPayload) ? 'APPROVED (All GOOD)' : 'NEEDS FIX';
+
+    await pool.query('UPDATE editor_tracker SET quality_check_json = ? WHERE video_id = ?', [qcJson, videoId]);
+    await pool.query('UPDATE videos SET quality_check_json = ? WHERE video_id = ?', [qcJson, videoId]);
+    await pool.query(
+      `INSERT INTO editor_history (video_id, at, by_name, action, text, remarks, round)
+       VALUES (?, ?, ?, 'QUALITY_CHECK', ?, ?, ?)`,
+      [videoId, nowLocalDateTime(), perms.staffName, `Quality check: ${qcStatusText}`, qcPayload.remarks || null, current.round]
+    );
+
+    const [updated] = await fetchHydratedTrackers('WHERE et.video_id = ?', [videoId]);
+    const { statusGroup, ...data } = updated;
+    return res.status(200).json({ success: true, data });
   } catch (err) {
     next(err);
   }
@@ -348,14 +453,36 @@ async function updateStages(req, res, next) {
       return res.status(404).json({ success: false, message: `Editor tracker not found for ${videoId}.` });
     }
     const current = items[0];
+    if (perms.isVideoEditorOnly && !isOwnEditorVideo(current, perms)) {
+      return res.status(403).json({ success: false, message: 'You do not have permission to update another editor\'s video.' });
+    }
     if (current.stage === 'APPROVED') {
       return res.status(400).json({ success: false, message: 'Approved videos cannot be edited.' });
     }
 
-    const { editorId, editorName, footageReceivedAt, assetsAt, editingCompletedAt } = req.body || {};
+    const { editorId, editorName, footageReceivedAt, assetsAt, editingCompletedAt, assetsUsed } = req.body || {};
     const nextFootage = footageReceivedAt !== undefined ? (footageReceivedAt || null) : (current.footageReceivedAt || null);
     const nextAssets = assetsAt !== undefined ? (assetsAt || null) : (current.assetsAt || null);
     const nextEditing = editingCompletedAt !== undefined ? (editingCompletedAt || null) : (current.editingCompletedAt || null);
+    const nextAssetsUsed = Array.isArray(assetsUsed) ? assetsUsed.map((x) => String(x || '').trim()).filter(Boolean) : current.assetsUsed;
+
+    if (!nextFootage) {
+      return res.status(400).json({ success: false, message: 'footageReceivedAt is required.' });
+    }
+
+    // Quality check must be APPROVED before setting editing fields, unless editing had already started
+    const editingAlreadyStarted = Boolean(current.assetsAt || current.editingCompletedAt);
+    const settingEditingFields = Boolean(
+      (assetsAt !== undefined && assetsAt) ||
+      (editingCompletedAt !== undefined && editingCompletedAt) ||
+      (Array.isArray(assetsUsed) && assetsUsed.length > 0)
+    );
+    if (settingEditingFields && !editingAlreadyStarted && !isQualityCheckApproved(current.qualityCheck)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Complete Quality Check (all 5 checks GOOD) before starting editing.',
+      });
+    }
 
     const mFoot = parseLocalMinutesEpoch(nextFootage);
     const mAssets = parseLocalMinutesEpoch(nextAssets);
@@ -374,31 +501,37 @@ async function updateStages(req, res, next) {
       return res.status(400).json({ success: false, message: 'Set assets received time before marking editing completed.' });
     }
 
+    const nextEditorId = editorId !== undefined ? (editorId ? Number(editorId) : null) : (current.editorId ? Number(current.editorId) : null);
+    const nextEditorName = editorName !== undefined ? (editorName || null) : (current.editorName || null);
+
     await pool.query(
       `UPDATE editor_tracker
-       SET editor_id = ?, editor_name = ?, footage_received_at = ?, assets_at = ?, editing_completed_at = ?
+       SET editor_id = ?, editor_name = ?, footage_received_at = ?, assets_at = ?, editing_completed_at = ?, assets_used_json = ?
        WHERE video_id = ?`,
       [
-        editorId !== undefined ? (editorId ? Number(editorId) : null) : (current.editorId ? Number(current.editorId) : null),
-        editorName !== undefined ? (editorName || null) : (current.editorName || null),
+        nextEditorId,
+        nextEditorName,
         nextFootage,
         nextAssets,
         nextEditing,
+        JSON.stringify(nextAssetsUsed || []),
         videoId,
       ]
     );
 
-    await pool.query(
-      `INSERT INTO editor_history (video_id, at, by_name, action, text, remarks, round)
-       VALUES (?, ?, ?, 'STAGE_UPDATE', ?, NULL, ?)`,
-      [
-        videoId,
-        nowLocalDateTime(),
-        perms.staffName,
-        `Updated editor/stage times${editorName ? ` (Editor: ${editorName})` : ''}`,
-        current.round,
-      ]
-    );
+    const changes = [];
+    if (String(nextEditorName || '') !== String(current.editorName || '')) changes.push(`Editor: ${nextEditorName || 'Unassigned'}`);
+    if (String(nextFootage || '') !== String(current.footageReceivedAt || '')) changes.push(`Footage received: ${nextFootage}`);
+    if (String(nextAssets || '') !== String(current.assetsAt || '')) changes.push(`Assets: ${nextAssets || 'cleared'}`);
+    if (String(nextEditing || '') !== String(current.editingCompletedAt || '')) changes.push(`Editing completed: ${nextEditing || 'cleared'}`);
+
+    for (const ch of (changes.length ? changes : ['Updated stage details'])) {
+      await pool.query(
+        `INSERT INTO editor_history (video_id, at, by_name, action, text, remarks, round)
+         VALUES (?, ?, ?, 'STAGE', ?, NULL, ?)`,
+        [videoId, nowLocalDateTime(), perms.staffName, ch, current.round]
+      );
+    }
 
     const [updated] = await fetchHydratedTrackers('WHERE et.video_id = ?', [videoId]);
     const { statusGroup, ...data } = updated;
@@ -427,6 +560,9 @@ async function updateCorrection(req, res, next) {
       return res.status(404).json({ success: false, message: `Editor tracker not found for ${videoId}.` });
     }
     const current = items[0];
+    if (perms.isVideoEditorOnly && !isOwnEditorVideo(current, perms)) {
+      return res.status(403).json({ success: false, message: 'You do not have permission to update another editor\'s video.' });
+    }
     if (current.stage === 'APPROVED') {
       return res.status(400).json({ success: false, message: 'Approved videos cannot be edited.' });
     }
@@ -507,6 +643,9 @@ async function updateLanguage(req, res, next) {
       return res.status(404).json({ success: false, message: `Editor tracker not found for ${videoId}.` });
     }
     const current = items[0];
+    if (perms.isVideoEditorOnly && !isOwnEditorVideo(current, perms)) {
+      return res.status(403).json({ success: false, message: 'You do not have permission to update another editor\'s video.' });
+    }
     if (current.stage === 'APPROVED') {
       return res.status(400).json({ success: false, message: 'Approved videos cannot be edited.' });
     }
@@ -645,14 +784,51 @@ async function reviewEditorTracker(req, res, next) {
   }
 }
 
+async function deleteEditorTracker(req, res, next) {
+  try {
+    await ensureMediaTables();
+    const perms = getMediaPermissions(req.staff);
+    if (!perms.isMD) {
+      return res.status(403).json({ success: false, message: 'Only MD or Admin can delete an Editor Tracker record.' });
+    }
+
+    const videoId = decodeURIComponent(req.params.videoId || '').trim();
+    const [existing] = await pool.query('SELECT video_id FROM editor_tracker WHERE video_id = ? LIMIT 1', [videoId]);
+    if (existing.length === 0) {
+      return res.status(404).json({ success: false, message: `Editor tracker not found for ${videoId}.` });
+    }
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.query('DELETE FROM editor_corrections WHERE video_id = ?', [videoId]);
+      await conn.query('DELETE FROM editor_language WHERE video_id = ?', [videoId]);
+      await conn.query('DELETE FROM editor_history WHERE video_id = ?', [videoId]);
+      await conn.query('DELETE FROM editor_tracker WHERE video_id = ?', [videoId]);
+      await conn.commit();
+    } catch (txErr) {
+      await conn.rollback();
+      throw txErr;
+    } finally {
+      conn.release();
+    }
+
+    return res.status(200).json({ success: true, message: `Deleted Editor Tracker for ${videoId}.` });
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
   createEditorTrackerTx,
   computeStageAndDelay,
   listEditorTrackers,
   getEditorSummary,
   getEditorTrackerById,
+  updateQualityCheck,
   updateStages,
   updateCorrection,
   updateLanguage,
   reviewEditorTracker,
+  deleteEditorTracker,
 };

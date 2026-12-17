@@ -25,6 +25,10 @@ function formatVideo(r) {
     topic: r.topic,
     status: r.status,
     deliveredAt: r.delivered_at || null,
+    qualityCheck: (() => {
+      if (!r.quality_check_json) return null;
+      try { return JSON.parse(r.quality_check_json); } catch { return null; }
+    })(),
     remarks: r.remarks || null,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -451,14 +455,6 @@ async function deleteVideo(req, res, next) {
     }
     const video = rows[0];
 
-    const [etRows] = await pool.query('SELECT video_id FROM editor_tracker WHERE video_id = ? LIMIT 1', [video.video_id]);
-    if (etRows.length > 0) {
-      return res.status(409).json({
-        success: false,
-        message: 'Cannot delete video because it already has an Editor Tracker record.',
-      });
-    }
-
     const [muRows] = await pool.query('SELECT id FROM media_uploads WHERE video_ref_id = ? LIMIT 1', [video.id]);
     if (muRows.length > 0) {
       return res.status(409).json({
@@ -467,7 +463,50 @@ async function deleteVideo(req, res, next) {
       });
     }
 
-    await pool.query('DELETE FROM videos WHERE id = ?', [id]);
+    const [etRows] = await pool.query('SELECT * FROM editor_tracker WHERE video_id = ? LIMIT 1', [video.video_id]);
+    if (etRows.length > 0) {
+      const et = etRows[0];
+      const hasAssetsUsed = (() => {
+        if (!et.assets_used_json) return false;
+        try { const arr = JSON.parse(et.assets_used_json); return Array.isArray(arr) && arr.length > 0; } catch { return false; }
+      })();
+      const [corrStarted] = await pool.query(
+        "SELECT 1 FROM editor_corrections WHERE video_id = ? AND status != 'NOT_STARTED' LIMIT 1",
+        [video.video_id]
+      );
+      const [langRows] = await pool.query('SELECT 1 FROM editor_language WHERE video_id = ? LIMIT 1', [video.video_id]);
+      const hasRealWork = Boolean(
+        et.assets_at ||
+        et.editing_completed_at ||
+        hasAssetsUsed ||
+        et.quality_check_json ||
+        (et.review_status && et.review_status !== 'PENDING') ||
+        corrStarted.length > 0 ||
+        langRows.length > 0
+      );
+      if (hasRealWork) {
+        return res.status(409).json({
+          success: false,
+          message: 'Cannot delete video because editing or review work has already started in Editor Tracker.',
+        });
+      }
+    }
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.query('DELETE FROM editor_corrections WHERE video_id = ?', [video.video_id]);
+      await conn.query('DELETE FROM editor_language WHERE video_id = ?', [video.video_id]);
+      await conn.query('DELETE FROM editor_history WHERE video_id = ?', [video.video_id]);
+      await conn.query('DELETE FROM editor_tracker WHERE video_id = ?', [video.video_id]);
+      await conn.query('DELETE FROM videos WHERE id = ?', [id]);
+      await conn.commit();
+    } catch (txErr) {
+      await conn.rollback();
+      throw txErr;
+    } finally {
+      conn.release();
+    }
     return res.status(200).json({ success: true, message: `Video ${video.video_id} deleted.` });
   } catch (err) {
     next(err);
