@@ -19,6 +19,7 @@ const mediaEditorRoutes = require('./mediaEditor.routes');
 const mediaUploadRoutes = require('./mediaUpload.routes');
 const mediaPerformanceRoutes = require('./mediaPerformance.routes');
 const mediaBoostRoutes = require('./mediaBoost.routes');
+const askevaIntegrationRoutes = require('./askevaIntegration.routes');
 const authController = require('../controllers/auth.controller');
 const { verifyStaffToken } = require('../middlewares/auth.middleware');
 
@@ -58,6 +59,7 @@ router.use('/editor-tracker', mediaEditorRoutes);
 router.use('/media-uploads', mediaUploadRoutes);
 router.use('/post-reviews', mediaPerformanceRoutes);
 router.use('/post-boosts', mediaBoostRoutes);
+router.use('/integrations/askeva', askevaIntegrationRoutes);
 
 // Mount CRM routes both at root and /crm namespace for full compatibility
 router.use('/', crmRoutes);
