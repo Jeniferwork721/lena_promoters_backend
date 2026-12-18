@@ -220,7 +220,10 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
       try {
         const res = await postAskEva(token, payload);
         const ok = res.status >= 200 && res.status < 300;
-        console.log(`[AskEvaAuto] ${ok ? 'SENT' : 'FAILED'} (${res.status}) to ${toNumber} via ${staffId} (${cType})`);
+        console.log(
+          `[AskEvaAuto] ${ok ? 'SENT' : 'FAILED'} (${res.status}) to ${toNumber} via ${staffId} (${cType})` +
+          (ok ? '' : ` -> ${JSON.stringify(res.data || {})}`)
+        );
         await pool.query(
           'UPDATE askeva_sent_customers SET status = ?, response_json = ? WHERE phone_normalized = ?',
           [ok ? 'SENT' : 'FAILED', JSON.stringify(res.data || {}).slice(0, 2000), phoneNorm]
