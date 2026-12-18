@@ -387,6 +387,7 @@ async function syncCallLogs(req, res, next) {
           phoneNumber: v[4],
           phoneNormalized: v[5],
           callType: v[7],
+          durationSeconds: v[8],
           callTimestamp: v[9],
         }));
 

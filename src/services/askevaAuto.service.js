@@ -123,40 +123,45 @@ function buildAskEvaTemplatePayload({
   };
 }
 
+function formatWhatsAppTarget(rawPhone) {
+  let digits = String(rawPhone || '').replace(/\D/g, '');
+  if (!digits) return null;
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.length === 11 && digits.startsWith('0')) {
+    digits = digits.slice(1);
+  }
+  if (digits.length === 10) {
+    return { phoneKey: digits, toNumber: `91${digits}` };
+  }
+  if (digits.length >= 11 && digits.length <= 15) {
+    const phoneKey = digits.startsWith('91') && digits.length === 12 ? digits.slice(2) : digits;
+    return { phoneKey, toNumber: digits };
+  }
+  return null;
+}
+
 /**
- * Checks whether a 10-digit normalized phone number already belongs to:
- * - an existing customer lead (customer_leads)
- * - an existing site visit customer (site_visits)
- * - an internal staff member (staff_users)
+ * Checks whether a normalized phone key already belongs to:
  * - an already-messaged customer (askeva_sent_customers)
+ * - an internal staff member (staff_users)
+ * Note: Existing customer_leads / site_visits who haven't been sent AskEva yet WILL receive it.
  */
-async function isExistingCustomerOrStaff(phoneNorm) {
-  if (!phoneNorm || phoneNorm.length < 10) return true;
+async function isExistingCustomerOrStaff(phoneKey) {
+  if (!phoneKey || phoneKey.length < 10) return true;
+  const last10 = phoneKey.slice(-10);
 
   const [sentRows] = await pool.query(
-    'SELECT phone_normalized FROM askeva_sent_customers WHERE phone_normalized = ? LIMIT 1',
-    [phoneNorm]
+    'SELECT phone_normalized FROM askeva_sent_customers WHERE phone_normalized = ? OR phone_normalized = ? LIMIT 1',
+    [phoneKey, last10]
   );
   if (sentRows.length > 0) return true;
-
-  const [leadRows] = await pool.query(
-    'SELECT id FROM customer_leads WHERE RIGHT(REGEXP_REPLACE(phone, "[^0-9]", ""), 10) = ? LIMIT 1',
-    [phoneNorm]
-  );
-  if (leadRows.length > 0) return true;
-
-  const [visitRows] = await pool.query(
-    'SELECT id FROM site_visits WHERE RIGHT(REGEXP_REPLACE(phone_number, "[^0-9]", ""), 10) = ? LIMIT 1',
-    [phoneNorm]
-  );
-  if (visitRows.length > 0) return true;
 
   const [staffRows] = await pool.query(
     `SELECT id FROM staff_users
      WHERE RIGHT(REGEXP_REPLACE(COALESCE(phone_number, ''), '[^0-9]', ''), 10) = ?
         OR RIGHT(REGEXP_REPLACE(COALESCE(personal_phone, ''), '[^0-9]', ''), 10) = ?
      LIMIT 1`,
-    [phoneNorm, phoneNorm]
+    [last10, last10]
   );
   if (staffRows.length > 0) return true;
 
@@ -180,15 +185,28 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
       return;
     }
 
-    // Strictly restricted to Jenifer (LP-EMP-112) unless ASKEVA_ALLOW_ALL_STAFF=true or overridden via env
+    // Allowed if ASKEVA_ALLOW_ALL_STAFF=true, employee has 'askeva_auto_send' permission, or matches allowlist (default LP-EMP-112)
     if (String(process.env.ASKEVA_ALLOW_ALL_STAFF || '').toLowerCase() !== 'true') {
       if (!staffId) return;
       const [staffRows] = await pool.query(
-        'SELECT id, employee_id, full_name FROM staff_users WHERE id = ? LIMIT 1',
+        'SELECT id, employee_id, full_name, permissions FROM staff_users WHERE id = ? LIMIT 1',
         [staffId]
       );
       const staffRow = staffRows[0];
       if (!staffRow) return;
+
+      let perms = [];
+      if (Array.isArray(staffRow.permissions)) {
+        perms = staffRow.permissions;
+      } else if (typeof staffRow.permissions === 'string' && staffRow.permissions.trim()) {
+        try {
+          const parsed = JSON.parse(staffRow.permissions);
+          if (Array.isArray(parsed)) perms = parsed;
+        } catch {
+          perms = staffRow.permissions.split(',').map((s) => s.trim()).filter(Boolean);
+        }
+      }
+      const hasPerm = perms.includes('askeva_auto_send');
 
       const allowedStaffIds = String(process.env.ASKEVA_ALLOWED_STAFF_IDS || '')
         .split(',')
@@ -201,7 +219,7 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
 
       const idMatch = allowedStaffIds.includes(String(staffRow.id));
       const empMatch = allowedEmpIds.includes(String(staffRow.employee_id || '').toUpperCase());
-      if (!idMatch && !empMatch) {
+      if (!hasPerm && !idMatch && !empMatch) {
         return;
       }
     }
@@ -225,6 +243,10 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
       const cType = String(Array.isArray(log) ? log[7] : (log?.callType || '')).toUpperCase();
       if (cType !== 'INCOMING' && cType !== 'OUTGOING') continue;
 
+      // Connected calls only (duration > 0 seconds)
+      const durationSec = Number(Array.isArray(log) ? log[8] : (log?.durationSeconds ?? 0)) || 0;
+      if (durationSec <= 0) continue;
+
       if (log?.callTimestamp) {
         const tsStr = String(log.callTimestamp).replace(' ', 'T') + (String(log.callTimestamp).includes('Z') ? '' : 'Z');
         const tsMs = Date.parse(tsStr);
@@ -232,21 +254,25 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
       }
 
       const rawPhone = Array.isArray(log) ? log[4] : log?.phoneNumber;
-      const phoneNorm = (Array.isArray(log) ? log[5] : log?.phoneNormalized) || normalizePhone(rawPhone);
-      if (!phoneNorm || phoneNorm.length !== 10) continue;
-      if (seenPhones.has(phoneNorm)) continue;
-      seenPhones.add(phoneNorm);
+      const target = formatWhatsAppTarget(rawPhone) || (
+        (Array.isArray(log) ? log[5] : log?.phoneNormalized)
+          ? formatWhatsAppTarget(Array.isArray(log) ? log[5] : log?.phoneNormalized)
+          : null
+      );
+      if (!target) continue;
+      const { phoneKey, toNumber } = target;
+      if (seenPhones.has(phoneKey)) continue;
+      seenPhones.add(phoneKey);
 
-      // Skip if already an existing customer, staff, or already sent
-      const exists = await isExistingCustomerOrStaff(phoneNorm);
+      // Skip only if already sent or internal staff
+      const exists = await isExistingCustomerOrStaff(phoneKey);
       if (exists) continue;
 
-      const toNumber = `91${phoneNorm}`;
       const [ins] = await pool.query(
         `INSERT IGNORE INTO askeva_sent_customers
           (phone_normalized, to_number, template_name, first_staff_id, first_call_type, status)
          VALUES (?, ?, ?, ?, ?, 'PENDING')`,
-        [phoneNorm, toNumber, templateName, staffId, cType]
+        [phoneKey, toNumber, templateName, staffId, cType]
       );
       if (!ins.affectedRows) continue;
 
@@ -268,13 +294,13 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
         );
         await pool.query(
           'UPDATE askeva_sent_customers SET status = ?, response_json = ? WHERE phone_normalized = ?',
-          [ok ? 'SENT' : 'FAILED', JSON.stringify(res.data || {}).slice(0, 2000), phoneNorm]
+          [ok ? 'SENT' : 'FAILED', JSON.stringify(res.data || {}).slice(0, 2000), phoneKey]
         );
       } catch (sendErr) {
         console.warn(`[AskEvaAuto] ERROR sending to ${toNumber}:`, sendErr?.message || sendErr);
         await pool.query(
           'UPDATE askeva_sent_customers SET status = ?, response_json = ? WHERE phone_normalized = ?',
-          ['FAILED', String(sendErr?.message || 'Send error').slice(0, 500), phoneNorm]
+          ['FAILED', String(sendErr?.message || 'Send error').slice(0, 500), phoneKey]
         );
       }
     }

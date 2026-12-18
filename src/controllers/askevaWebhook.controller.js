@@ -170,18 +170,36 @@ async function receiveWebhook(req, res, next) {
 async function listWebhookResponses(req, res, next) {
   try {
     await ensureAskEvaWebhookTable();
-    const { q, type, limit = '100', page = '1' } = req.query;
+    const { ensureAskEvaSentTable } = require('../services/askevaAuto.service');
+    await ensureAskEvaSentTable();
+
+    const { q, type, mineOnly, limit = '100', page = '1' } = req.query;
     const where = [];
     const params = [];
 
+    const callerId = req.staff?.id;
+    const roleUpper = String(req.staff?.role || '').toUpperCase();
+    const perms = Array.isArray(req.staff?.permissions)
+      ? req.staff.permissions
+      : (typeof req.staff?.permissions === 'string' ? JSON.parse(req.staff.permissions || '[]') : []);
+    const canSeeAll = ['ADMIN', 'SUPER_ADMIN', 'MD', 'HR', 'GENERAL_MANAGER'].includes(roleUpper) ||
+      perms.includes('*') ||
+      perms.includes('askeva_responses_all') ||
+      perms.includes('reports_all');
+
+    if (String(mineOnly) === 'true' || !canSeeAll) {
+      where.push('sc.first_staff_id = ?');
+      params.push(callerId || 0);
+    }
+
     if (type && type !== 'ALL') {
-      where.push('message_type = ?');
+      where.push('r.message_type = ?');
       params.push(String(type).trim());
     }
     if (q && String(q).trim()) {
       const like = `%${String(q).trim()}%`;
-      where.push('(from_number LIKE ? OR contact_name LIKE ? OR message_text LIKE ? OR flow_response_json LIKE ?)');
-      params.push(like, like, like, like);
+      where.push('(r.from_number LIKE ? OR r.contact_name LIKE ? OR r.message_text LIKE ? OR r.flow_response_json LIKE ? OR su.full_name LIKE ?)');
+      params.push(like, like, like, like, like);
     }
 
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
@@ -190,16 +208,23 @@ async function listWebhookResponses(req, res, next) {
     const offset = (pg - 1) * lim;
 
     const [rows] = await pool.query(
-      `SELECT id, message_id AS messageId, waba_id AS wabaId,
-              display_phone_number AS displayPhoneNumber, phone_number_id AS phoneNumberId,
-              from_number AS fromNumber, phone_normalized AS phoneNormalized,
-              contact_name AS contactName, message_type AS messageType,
-              message_text AS messageText, flow_response_json AS flowResponseJson,
-              context_message_id AS contextMessageId, context_from AS contextFrom,
-              msg_timestamp AS msgTimestamp, created_at AS createdAt
-       FROM askeva_webhook_responses
+      `SELECT r.id, r.message_id AS messageId, r.waba_id AS wabaId,
+              r.display_phone_number AS displayPhoneNumber, r.phone_number_id AS phoneNumberId,
+              r.from_number AS fromNumber, r.phone_normalized AS phoneNormalized,
+              r.contact_name AS contactName, r.message_type AS messageType,
+              r.message_text AS messageText, r.flow_response_json AS flowResponseJson,
+              r.context_message_id AS contextMessageId, r.context_from AS contextFrom,
+              r.msg_timestamp AS msgTimestamp, r.created_at AS createdAt,
+              sc.first_staff_id AS sentByStaffId,
+              su.employee_id AS sentByEmployeeId,
+              su.full_name AS sentByStaffName,
+              sc.sent_at AS templateSentAt
+       FROM askeva_webhook_responses r
+       LEFT JOIN askeva_sent_customers sc
+         ON RIGHT(sc.to_number, 10) = RIGHT(r.from_number, 10)
+       LEFT JOIN staff_users su ON su.id = sc.first_staff_id
        ${whereSql}
-       ORDER BY COALESCE(msg_timestamp, created_at) DESC, id DESC
+       ORDER BY COALESCE(r.msg_timestamp, r.created_at) DESC, r.id DESC
        LIMIT ? OFFSET ?`,
       [...params, lim, offset]
     );
