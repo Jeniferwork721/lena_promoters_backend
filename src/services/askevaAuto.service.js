@@ -67,6 +67,7 @@ function buildAskEvaTemplatePayload({
   languageCode = 'en',
   videoUrl = '',
   bodyParameters = [],
+  flowToken = '',
 }) {
   const components = [];
   const cleanVideo = String(videoUrl || '').trim();
@@ -89,6 +90,22 @@ function buildAskEvaTemplatePayload({
     components.push({
       type: 'body',
       parameters: cleanParams,
+    });
+  }
+  const cleanFlowToken = String(flowToken || '').trim();
+  if (cleanFlowToken) {
+    components.push({
+      type: 'button',
+      sub_type: 'flow',
+      index: '0',
+      parameters: [
+        {
+          type: 'action',
+          action: {
+            flow_token: cleanFlowToken,
+          },
+        },
+      ],
     });
   }
 
@@ -197,6 +214,8 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
       'https://api.lenapromoterspvtltd.com/uploads/customer_enquiry.mp4'
     ).trim();
     const bodyParam = String(process.env.ASKEVA_NEW_CUSTOMER_BODY_PARAM || '').trim();
+    const flowId = String(process.env.ASKEVA_NEW_CUSTOMER_FLOW_ID || '1181002477725326').trim();
+    const flowToken = flowId && flowId.toLowerCase() !== 'none' ? `${flowId}:auto` : '';
 
     const maxAgeMins = Math.max(1, parseInt(process.env.ASKEVA_MAX_AGE_MINUTES || '60', 10) || 60);
     const cutoffMs = Date.now() - maxAgeMins * 60 * 1000;
@@ -237,6 +256,7 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
         languageCode,
         videoUrl,
         bodyParameters: bodyParam ? [bodyParam] : [],
+        flowToken,
       });
 
       try {
