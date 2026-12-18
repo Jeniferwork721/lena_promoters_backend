@@ -1,43 +1,4 @@
-const https = require('https');
-
-function postAskEva(token, payload) {
-  return new Promise((resolve, reject) => {
-    const bodyStr = JSON.stringify(payload);
-    const url = new URL(`https://backend.askeva.io/v1/message/send-message?token=${encodeURIComponent(token)}`);
-    const req = https.request(
-      url,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(bodyStr),
-        },
-        timeout: 15000,
-      },
-      (res) => {
-        let data = '';
-        res.on('data', (chunk) => {
-          data += chunk;
-        });
-        res.on('end', () => {
-          let parsed = null;
-          try {
-            parsed = JSON.parse(data);
-          } catch (_) {
-            parsed = { raw: data };
-          }
-          resolve({ status: res.statusCode || 500, data: parsed });
-        });
-      }
-    );
-    req.on('error', reject);
-    req.on('timeout', () => {
-      req.destroy(new Error('AskEva API request timed out'));
-    });
-    req.write(bodyStr);
-    req.end();
-  });
-}
+const { postAskEva, buildAskEvaTemplatePayload } = require('../services/askevaAuto.service');
 
 /**
  * POST /api/v1/whatsapp/askeva-send
@@ -74,34 +35,18 @@ async function sendAskEvaTemplate(req, res, next) {
 
     const templateName = String(req.body?.templateName || 'testapitemp').trim() || 'testapitemp';
     const languageCode = String(req.body?.languageCode || 'en').trim() || 'en';
+    const videoUrl = String(req.body?.videoUrl || '').trim();
     const rawParams = Array.isArray(req.body?.parameters)
       ? req.body.parameters
-      : [req.body?.param1 ?? '6-7', req.body?.param2 ?? 'something'];
+      : [req.body?.param1 ?? '6-7', req.body?.param2 ?? ''];
 
-    const parameters = rawParams
-      .map((p) => String(p ?? '').trim())
-      .filter((p) => p.length > 0)
-      .map((p) => ({ type: 'text', text: p }));
-
-    const payload = {
+    const payload = buildAskEvaTemplatePayload({
       to: cleanTo,
-      type: 'template',
-      template: {
-        language: {
-          policy: 'deterministic',
-          code: languageCode,
-        },
-        name: templateName,
-        components: parameters.length > 0
-          ? [
-              {
-                type: 'body',
-                parameters,
-              },
-            ]
-          : [],
-      },
-    };
+      templateName,
+      languageCode,
+      videoUrl,
+      bodyParameters: rawParams,
+    });
 
     const result = await postAskEva(token, payload);
     const ok = result.status >= 200 && result.status < 300;

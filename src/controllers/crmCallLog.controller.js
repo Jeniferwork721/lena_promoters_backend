@@ -5,6 +5,7 @@ const {
   rebuildPairsInTx,
   backfillReconnectCycles,
 } = require('../utils/reconnectCycles');
+const { processNewCustomerAutoMessages } = require('../services/askevaAuto.service');
 
 let tableEnsured = false;
 let backfillStarted = false;
@@ -396,6 +397,11 @@ async function syncCallLogs(req, res, next) {
       conn.release();
     }
     empSummaryCache.clear();
+
+    // Trigger automated AskEva welcome template for brand-new customers (guarded by ASKEVA_AUTO_ENABLED=true)
+    setImmediate(() => {
+      processNewCustomerAutoMessages(values, staffId);
+    });
 
     return res.status(200).json({
       success: true,
