@@ -158,7 +158,10 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
     }
     const token = String(process.env.ASKEVA_TOKEN || '').trim();
     const templateName = String(process.env.ASKEVA_NEW_CUSTOMER_TEMPLATE || 'customer_enquiry').trim();
-    if (!token || !templateName) return;
+    if (!token || !templateName) {
+      console.warn('[AskEvaAuto] Missing ASKEVA_TOKEN or ASKEVA_NEW_CUSTOMER_TEMPLATE');
+      return;
+    }
 
     // Currently restricted to Jenifer's calls only (unless ASKEVA_ALLOW_ALL_STAFF=true)
     if (String(process.env.ASKEVA_ALLOW_ALL_STAFF || '').toLowerCase() !== 'true') {
@@ -184,10 +187,11 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
 
     const seenPhones = new Set();
     for (const log of syncedLogs) {
-      const cType = String(log.callType || '').toUpperCase();
+      const cType = String(Array.isArray(log) ? log[7] : (log?.callType || '')).toUpperCase();
       if (cType !== 'INCOMING' && cType !== 'OUTGOING') continue;
 
-      const phoneNorm = normalizePhone(log.phoneNumber);
+      const rawPhone = Array.isArray(log) ? log[4] : log?.phoneNumber;
+      const phoneNorm = (Array.isArray(log) ? log[5] : log?.phoneNormalized) || normalizePhone(rawPhone);
       if (!phoneNorm || phoneNorm.length !== 10) continue;
       if (seenPhones.has(phoneNorm)) continue;
       seenPhones.add(phoneNorm);
@@ -216,11 +220,13 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
       try {
         const res = await postAskEva(token, payload);
         const ok = res.status >= 200 && res.status < 300;
+        console.log(`[AskEvaAuto] ${ok ? 'SENT' : 'FAILED'} (${res.status}) to ${toNumber} via ${staffId} (${cType})`);
         await pool.query(
           'UPDATE askeva_sent_customers SET status = ?, response_json = ? WHERE phone_normalized = ?',
           [ok ? 'SENT' : 'FAILED', JSON.stringify(res.data || {}).slice(0, 2000), phoneNorm]
         );
       } catch (sendErr) {
+        console.warn(`[AskEvaAuto] ERROR sending to ${toNumber}:`, sendErr?.message || sendErr);
         await pool.query(
           'UPDATE askeva_sent_customers SET status = ?, response_json = ? WHERE phone_normalized = ?',
           ['FAILED', String(sendErr?.message || 'Send error').slice(0, 500), phoneNorm]

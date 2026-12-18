@@ -399,8 +399,13 @@ async function syncCallLogs(req, res, next) {
     empSummaryCache.clear();
 
     // Trigger automated AskEva welcome template for brand-new customers (guarded by ASKEVA_AUTO_ENABLED=true)
+    const autoMsgLogs = values.map((v) => ({
+      phoneNumber: v[4],
+      phoneNormalized: v[5],
+      callType: v[7],
+    }));
     setImmediate(() => {
-      processNewCustomerAutoMessages(values, staffId);
+      processNewCustomerAutoMessages(autoMsgLogs, staffId);
     });
 
     return res.status(200).json({
