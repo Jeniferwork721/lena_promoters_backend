@@ -372,8 +372,24 @@ async function syncCallLogs(req, res, next) {
     }
 
     const conn = await pool.getConnection();
+    let newlyInsertedLogs = [];
     try {
       await conn.beginTransaction();
+      const batchKeys = values.map((v) => v[10]);
+      const [existingKeyRows] = await conn.query(
+        'SELECT device_call_key FROM staff_call_logs WHERE staff_id = ? AND device_call_key IN (?)',
+        [staffId, batchKeys]
+      );
+      const existingKeySet = new Set(existingKeyRows.map((r) => r.device_call_key));
+      newlyInsertedLogs = values
+        .filter((v) => !existingKeySet.has(v[10]))
+        .map((v) => ({
+          phoneNumber: v[4],
+          phoneNormalized: v[5],
+          callType: v[7],
+          callTimestamp: v[9],
+        }));
+
       await conn.query(
         `INSERT INTO staff_call_logs
           (staff_id, employee_id, staff_name, branch_location, phone_number, phone_normalized, contact_name, call_type, duration_seconds, call_timestamp, device_call_key)
@@ -398,15 +414,12 @@ async function syncCallLogs(req, res, next) {
     }
     empSummaryCache.clear();
 
-    // Trigger automated AskEva welcome template for brand-new customers (guarded by ASKEVA_AUTO_ENABLED=true)
-    const autoMsgLogs = values.map((v) => ({
-      phoneNumber: v[4],
-      phoneNormalized: v[5],
-      callType: v[7],
-    }));
-    setImmediate(() => {
-      processNewCustomerAutoMessages(autoMsgLogs, staffId);
-    });
+    // Trigger automated AskEva welcome template only for genuinely new call logs (guarded by ASKEVA_AUTO_ENABLED=true)
+    if (newlyInsertedLogs.length > 0) {
+      setImmediate(() => {
+        processNewCustomerAutoMessages(newlyInsertedLogs, staffId);
+      });
+    }
 
     return res.status(200).json({
       success: true,

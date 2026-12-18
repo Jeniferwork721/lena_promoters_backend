@@ -167,12 +167,30 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
     if (String(process.env.ASKEVA_ALLOW_ALL_STAFF || '').toLowerCase() !== 'true') {
       if (!staffId) return;
       const [staffRows] = await pool.query(
-        'SELECT full_name FROM staff_users WHERE id = ? LIMIT 1',
+        'SELECT id, employee_id, full_name FROM staff_users WHERE id = ? LIMIT 1',
         [staffId]
       );
-      const staffName = String(staffRows[0]?.full_name || '').toLowerCase();
-      if (!staffName.includes('jenifer')) {
-        return;
+      const staffRow = staffRows[0];
+      if (!staffRow) return;
+
+      const allowedStaffIds = String(process.env.ASKEVA_ALLOWED_STAFF_IDS || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const allowedEmpIds = String(process.env.ASKEVA_ALLOWED_EMPLOYEE_IDS || '')
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
+
+      if (allowedStaffIds.length > 0 || allowedEmpIds.length > 0) {
+        const idMatch = allowedStaffIds.includes(String(staffRow.id));
+        const empMatch = allowedEmpIds.includes(String(staffRow.employee_id || '').toUpperCase());
+        if (!idMatch && !empMatch) return;
+      } else {
+        const staffName = String(staffRow.full_name || '').toLowerCase();
+        if (!staffName.includes('jenifer')) {
+          return;
+        }
       }
     }
 
@@ -185,10 +203,19 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
     ).trim();
     const bodyParam = String(process.env.ASKEVA_NEW_CUSTOMER_BODY_PARAM || '').trim();
 
+    const maxAgeMins = Math.max(1, parseInt(process.env.ASKEVA_MAX_AGE_MINUTES || '60', 10) || 60);
+    const cutoffMs = Date.now() - maxAgeMins * 60 * 1000;
+
     const seenPhones = new Set();
     for (const log of syncedLogs) {
       const cType = String(Array.isArray(log) ? log[7] : (log?.callType || '')).toUpperCase();
       if (cType !== 'INCOMING' && cType !== 'OUTGOING') continue;
+
+      if (log?.callTimestamp) {
+        const tsStr = String(log.callTimestamp).replace(' ', 'T') + (String(log.callTimestamp).includes('Z') ? '' : 'Z');
+        const tsMs = Date.parse(tsStr);
+        if (Number.isFinite(tsMs) && tsMs < cutoffMs) continue;
+      }
 
       const rawPhone = Array.isArray(log) ? log[4] : log?.phoneNumber;
       const phoneNorm = (Array.isArray(log) ? log[5] : log?.phoneNormalized) || normalizePhone(rawPhone);
