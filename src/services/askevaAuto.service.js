@@ -163,7 +163,7 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
       return;
     }
 
-    // Currently restricted to Jenifer's calls only (unless ASKEVA_ALLOW_ALL_STAFF=true)
+    // Strictly restricted to Jenifer (LP-EMP-112) unless ASKEVA_ALLOW_ALL_STAFF=true or overridden via env
     if (String(process.env.ASKEVA_ALLOW_ALL_STAFF || '').toLowerCase() !== 'true') {
       if (!staffId) return;
       const [staffRows] = await pool.query(
@@ -177,20 +177,15 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-      const allowedEmpIds = String(process.env.ASKEVA_ALLOWED_EMPLOYEE_IDS || '')
+      const allowedEmpIds = String(process.env.ASKEVA_ALLOWED_EMPLOYEE_IDS || 'LP-EMP-112')
         .split(',')
         .map((s) => s.trim().toUpperCase())
         .filter(Boolean);
 
-      if (allowedStaffIds.length > 0 || allowedEmpIds.length > 0) {
-        const idMatch = allowedStaffIds.includes(String(staffRow.id));
-        const empMatch = allowedEmpIds.includes(String(staffRow.employee_id || '').toUpperCase());
-        if (!idMatch && !empMatch) return;
-      } else {
-        const staffName = String(staffRow.full_name || '').toLowerCase();
-        if (!staffName.includes('jenifer')) {
-          return;
-        }
+      const idMatch = allowedStaffIds.includes(String(staffRow.id));
+      const empMatch = allowedEmpIds.includes(String(staffRow.employee_id || '').toUpperCase());
+      if (!idMatch && !empMatch) {
+        return;
       }
     }
 
