@@ -115,10 +115,14 @@ async function saveChecklist(req, res, next) {
       return res.status(400).json({ success: false, message: 'Invalid request.' });
     }
 
+    const canViewAll = isMD || perms.includes('frontoffice_checklist_view');
     const today = todayIstYmd();
     const yesterday = addDaysYmd(today, -1);
-    if (urlDate !== today && urlDate !== yesterday) {
-      return res.status(422).json({ success: false, message: 'This date can no longer be changed.' });
+    if (urlDate > today) {
+      return res.status(400).json({ success: false, message: 'Future dates are not allowed.' });
+    }
+    if (urlDate < yesterday && !canViewAll) {
+      return res.status(400).json({ success: false, message: 'This date can no longer be changed.' });
     }
 
     const deduped = [];
@@ -126,7 +130,7 @@ async function saveChecklist(req, res, next) {
     for (const rawKey of body.done) {
       const key = String(rawKey ?? '').trim();
       if (!VALID_TASKS.has(key)) {
-        return res.status(422).json({ success: false, message: `Unknown task: ${key}.` });
+        return res.status(400).json({ success: false, message: `Unknown task: ${key}.` });
       }
       if (!seen.has(key)) {
         seen.add(key);
