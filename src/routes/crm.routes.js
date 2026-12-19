@@ -64,7 +64,8 @@ router.delete('/customer-leads/:id', requireLeadOrMD, crmLead.deleteCustomerLead
 // 6. TASKS (Section 6: #26 to #28)
 // ==========================================================
 router.get('/tasks', crmTask.getTasks);
-router.post('/tasks', requireLeadOrMD, crmTask.createTask);
+router.post('/tasks', crmTask.createTask);
+router.post('/tasks/bulk', crmTask.createBulkTasks);
 router.patch('/tasks/:id/status', crmTask.updateTaskStatus);
 
 // ==========================================================
