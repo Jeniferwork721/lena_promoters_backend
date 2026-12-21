@@ -85,9 +85,7 @@ async function pingLocation(req, res, next) {
     const address = String(b.address || '').trim().slice(0, 500) || null;
     const source = String(b.source || 'foreground_service').trim().slice(0, 30);
 
-    if (gpsEnabled && (lat == null || lng == null)) {
-      return res.status(400).json({ success: false, message: 'lat and lng are required when GPS is enabled.' });
-    }
+    console.log(`[StaffLocation] ping staffId=${staffId} gps=${gpsEnabled} bg=${bgPermission} hasLoc=${lat != null && lng != null} source=${source}`);
 
     await pool.query(
       `INSERT INTO staff_live_locations
