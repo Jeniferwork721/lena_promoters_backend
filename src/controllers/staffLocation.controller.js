@@ -1,4 +1,5 @@
 const { pool } = require('../config/db');
+const { sendHighPriorityDataPush } = require('../services/fcm.service');
 
 let tableEnsured = false;
 
@@ -13,12 +14,26 @@ async function ensureStaffLocationTable() {
       \`address\` VARCHAR(500) NULL,
       \`battery_pct\` INT NULL,
       \`gps_enabled\` TINYINT(1) NOT NULL DEFAULT 1,
+      \`bg_permission\` TINYINT(1) NULL,
       \`source\` VARCHAR(30) NULL,
+      \`fcm_token\` VARCHAR(512) NULL,
       \`locate_requested_at\` TIMESTAMP NULL,
       \`updated_at\` TIMESTAMP NULL,
       KEY \`ix_sll_updated\` (\`updated_at\`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
+
+  const [cols] = await pool.query(
+    `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'staff_live_locations'`
+  );
+  const existing = new Set(cols.map((c) => String(c.COLUMN_NAME).toLowerCase()));
+  if (!existing.has('fcm_token')) {
+    await pool.query('ALTER TABLE staff_live_locations ADD COLUMN fcm_token VARCHAR(512) NULL');
+  }
+  if (!existing.has('bg_permission')) {
+    await pool.query('ALTER TABLE staff_live_locations ADD COLUMN bg_permission TINYINT(1) NULL');
+  }
   tableEnsured = true;
 }
 
@@ -58,6 +73,9 @@ async function pingLocation(req, res, next) {
 
     const b = req.body || {};
     const gpsEnabled = b.gpsEnabled === false || b.gpsEnabled === 0 || b.gpsEnabled === 'false' ? 0 : 1;
+    const bgPermission = b.bgPermission === undefined || b.bgPermission === null
+      ? null
+      : (b.bgPermission === true || b.bgPermission === 1 || b.bgPermission === 'true' ? 1 : 0);
     const lat = b.lat != null && Number.isFinite(Number(b.lat)) ? Number(b.lat) : null;
     const lng = b.lng != null && Number.isFinite(Number(b.lng)) ? Number(b.lng) : null;
     const accuracy = b.accuracy != null && Number.isFinite(Number(b.accuracy)) ? Number(b.accuracy) : null;
@@ -73,8 +91,8 @@ async function pingLocation(req, res, next) {
 
     await pool.query(
       `INSERT INTO staff_live_locations
-        (staff_id, lat, lng, accuracy, address, battery_pct, gps_enabled, source, locate_requested_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NOW())
+        (staff_id, lat, lng, accuracy, address, battery_pct, gps_enabled, bg_permission, source, locate_requested_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NOW())
        ON DUPLICATE KEY UPDATE
          lat = COALESCE(VALUES(lat), lat),
          lng = COALESCE(VALUES(lng), lng),
@@ -82,10 +100,11 @@ async function pingLocation(req, res, next) {
          address = COALESCE(VALUES(address), address),
          battery_pct = COALESCE(VALUES(battery_pct), battery_pct),
          gps_enabled = VALUES(gps_enabled),
+         bg_permission = COALESCE(VALUES(bg_permission), bg_permission),
          source = VALUES(source),
          locate_requested_at = NULL,
          updated_at = NOW()`,
-      [staffId, lat, lng, accuracy, address, batteryPct, gpsEnabled, source]
+      [staffId, lat, lng, accuracy, address, batteryPct, gpsEnabled, bgPermission, source]
     );
 
     return res.status(200).json({ success: true, message: 'Location updated.' });
@@ -127,8 +146,35 @@ async function getPendingRequest(req, res, next) {
 }
 
 /**
+ * POST /api/v1/staff-location/fcm-token
+ * Staff app registers/refreshes its Firebase Cloud Messaging token.
+ */
+async function registerFcmToken(req, res, next) {
+  try {
+    await ensureStaffLocationTable();
+    const staffId = req.staff?.id;
+    if (!staffId) {
+      return res.status(401).json({ success: false, message: 'Authentication required.' });
+    }
+    const fcmToken = String(req.body?.fcmToken || '').trim().slice(0, 512);
+    if (!fcmToken) {
+      return res.status(400).json({ success: false, message: 'fcmToken is required.' });
+    }
+    await pool.query(
+      `INSERT INTO staff_live_locations (staff_id, fcm_token)
+       VALUES (?, ?)
+       ON DUPLICATE KEY UPDATE fcm_token = VALUES(fcm_token)`,
+      [staffId, fcmToken]
+    );
+    return res.status(200).json({ success: true, message: 'FCM token saved.' });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
  * POST /api/v1/staff-location/:staffId/request
- * MD requests a fresh live location from a specific employee's CUG phone.
+ * MD requests a fresh live location from a specific employee's CUG phone (triggers high-priority FCM push).
  */
 async function requestLiveLocation(req, res, next) {
   try {
@@ -149,9 +195,30 @@ async function requestLiveLocation(req, res, next) {
       [targetId]
     );
 
+    const [[row]] = await pool.query(
+      'SELECT fcm_token FROM staff_live_locations WHERE staff_id = ? LIMIT 1',
+      [targetId]
+    );
+
+    let fcmResult = { sent: false, reason: 'No FCM token' };
+    if (row?.fcm_token) {
+      try {
+        fcmResult = await sendHighPriorityDataPush(row.fcm_token, {
+          type: 'LOCATE_NOW',
+          requestedAt: new Date().toISOString(),
+        });
+      } catch (e) {
+        console.warn('[StaffLocation] FCM send error:', e?.message || e);
+        fcmResult = { sent: false, reason: e?.message || 'FCM error' };
+      }
+    }
+
     return res.status(200).json({
       success: true,
-      message: 'Live location request sent to device.',
+      fcmSent: Boolean(fcmResult.sent),
+      message: fcmResult.sent
+        ? 'Instant FCM wake-up sent to device.'
+        : 'Location request queued (device will report when online).',
     });
   } catch (err) {
     next(err);
@@ -185,6 +252,8 @@ async function listStaffLocations(req, res, next) {
         l.address,
         l.battery_pct AS batteryPct,
         l.gps_enabled AS gpsEnabled,
+        l.bg_permission AS bgPermission,
+        (l.fcm_token IS NOT NULL AND l.fcm_token <> '') AS fcmReady,
         l.source,
         l.locate_requested_at AS locateRequestedAt,
         l.updated_at AS updatedAt
@@ -209,6 +278,8 @@ async function listStaffLocations(req, res, next) {
       address: r.address || '',
       batteryPct: r.batteryPct != null ? Number(r.batteryPct) : null,
       gpsEnabled: r.gpsEnabled == null ? null : Boolean(r.gpsEnabled),
+      bgPermission: r.bgPermission == null ? null : Boolean(r.bgPermission),
+      fcmReady: Boolean(r.fcmReady),
       source: r.source || '',
       locatePending: Boolean(
         r.locateRequestedAt &&
@@ -225,6 +296,7 @@ async function listStaffLocations(req, res, next) {
 
 module.exports = {
   pingLocation,
+  registerFcmToken,
   getPendingRequest,
   requestLiveLocation,
   listStaffLocations,
