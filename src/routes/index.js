@@ -23,6 +23,7 @@ const askevaIntegrationRoutes = require('./askevaIntegration.routes');
 const frontOfficeChecklistRoutes = require('./frontOfficeChecklist.routes');
 const eyeCampRoutes = require('./eyeCamp.routes');
 const staffLocationRoutes = require('./staffLocation.routes');
+const chatRoutes = require('./chat.routes');
 const authController = require('../controllers/auth.controller');
 const { verifyStaffToken } = require('../middlewares/auth.middleware');
 
@@ -66,6 +67,7 @@ router.use('/integrations/askeva', askevaIntegrationRoutes);
 router.use('/front-office-checklist', frontOfficeChecklistRoutes);
 router.use('/eye-camp', eyeCampRoutes);
 router.use('/staff-location', staffLocationRoutes);
+router.use('/chat', chatRoutes);
 
 // Mount CRM routes both at root and /crm namespace for full compatibility
 router.use('/', crmRoutes);
