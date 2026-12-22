@@ -145,13 +145,55 @@ async function getConvMemberIds(convId) {
   return rows.map((r) => String(r.person_id));
 }
 
+async function ensureDirectConversationByConvId(convId, callerId) {
+  const m = /^d:(\d+)\|(\d+)$/.exec(String(convId || ''));
+  if (!m) return null;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  if (!a || !b || a === b) return null;
+  if (Number(callerId) !== a && Number(callerId) !== b) return null;
+
+  const pair = [a, b].sort((x, y) => x - y);
+  const directKey = `${pair[0]}|${pair[1]}`;
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    await conn.query(
+      `INSERT IGNORE INTO chat_conversations (id, type, name, direct_key, created_by)
+       VALUES (?, 'direct', NULL, ?, ?)`,
+      [convId, directKey, callerId]
+    );
+    await conn.query(
+      `INSERT IGNORE INTO chat_members (conversation_id, person_id, role, last_read_at)
+       VALUES (?, ?, 'member', NOW(3)), (?, ?, 'member', NULL)`,
+      [convId, callerId, convId, callerId === a ? b : a]
+    );
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+
+  const [[row]] = await pool.query(
+    'SELECT conversation_id, person_id, role, left_at, last_read_at FROM chat_members WHERE conversation_id = ? AND person_id = ? LIMIT 1',
+    [convId, callerId]
+  );
+  return row && row.left_at == null ? row : null;
+}
+
 async function getMembership(convId, staffId) {
   const [[row]] = await pool.query(
     'SELECT conversation_id, person_id, role, left_at, last_read_at FROM chat_members WHERE conversation_id = ? AND person_id = ? LIMIT 1',
     [convId, staffId]
   );
-  if (!row || row.left_at != null) return null;
-  return row;
+  if (row && row.left_at == null) return row;
+  if (!row) {
+    return ensureDirectConversationByConvId(convId, staffId);
+  }
+  return null;
 }
 
 async function hydrateMessages(rawMsgs) {
@@ -203,12 +245,15 @@ async function hydrateMessages(rawMsgs) {
   }
 
   return rawMsgs.map((m) => {
+    const atMs = m.created_at ? new Date(m.created_at).getTime() : Date.now();
     const out = {
       id: m.id,
       conversationId: m.conversation_id,
       type: m.type,
       senderId: m.sender_id != null ? String(m.sender_id) : null,
+      from: m.sender_id != null ? String(m.sender_id) : 'system',
       createdAt: toIso(m.created_at),
+      at: atMs,
     };
     if (m.type === 'deleted') {
       out.deletedAt = toIso(m.deleted_at);
@@ -221,19 +266,23 @@ async function hydrateMessages(rawMsgs) {
       out.file = fileMap.get(m.file_id);
     }
     if (m.type === 'location' && m.lat != null && m.lng != null) {
-      out.location = {
+      const locObj = {
         lat: Number(m.lat),
         lng: Number(m.lng),
         label: m.location_label || '',
       };
+      out.location = locObj;
+      out.loc = locObj;
     }
     if (m.type === 'poll') {
       const opts = (pollOptionsMap.get(m.id) || []).map((o) => ({
         id: o.id,
+        t: o.text,
         text: o.text,
         votes: pollVotesMap.get(`${m.id}|${o.id}`) || [],
       }));
       out.poll = {
+        q: m.poll_question || '',
         question: m.poll_question || '',
         multi: Boolean(m.poll_multi),
         closed: Boolean(m.poll_closed),
@@ -295,17 +344,25 @@ async function buildConversationPayload(convRows, callerId) {
   );
   const unreadMap = new Map(unreadRows.map((u) => [u.conversation_id, Number(u.cnt)]));
 
-  return convRows.map((c) => ({
-    id: c.id,
-    type: c.type,
-    name: c.type === 'group' ? (c.name || '') : '',
-    createdBy: String(c.created_by),
-    createdAt: toIso(c.created_at),
-    lastMessageAt: toIso(c.last_message_at),
-    members: membersMap.get(c.id) || [],
-    lastMessage: lastMsgMap.get(c.id) || null,
-    unreadCount: unreadMap.get(c.id) || 0,
-  }));
+  return convRows.map((c) => {
+    const details = membersMap.get(c.id) || [];
+    const lastMsg = lastMsgMap.get(c.id) || null;
+    const unreadCnt = unreadMap.get(c.id) || 0;
+    return {
+      id: c.id,
+      type: c.type,
+      name: c.type === 'group' ? (c.name || '') : '',
+      createdBy: String(c.created_by),
+      createdAt: c.created_at ? new Date(c.created_at).getTime() : Date.now(),
+      lastMessageAt: toIso(c.last_message_at),
+      members: details.map((m) => m.personId),
+      memberDetails: details,
+      last: lastMsg,
+      lastMessage: lastMsg,
+      unread: unreadCnt,
+      unreadCount: unreadCnt,
+    };
+  });
 }
 
 /**
@@ -414,10 +471,10 @@ async function createConversation(req, res, next) {
       );
       if (existing) {
         const [payload] = await buildConversationPayload([existing], callerId);
-        return res.status(200).json({ success: true, data: payload });
+        return res.status(200).json({ success: true, data: payload, conversation: payload });
       }
 
-      const convId = uid('c');
+      const convId = 'd:' + [String(callerId), String(targetId)].sort().join('|');
       const conn = await pool.getConnection();
       try {
         await conn.beginTransaction();
@@ -438,7 +495,7 @@ async function createConversation(req, res, next) {
           const [[dup]] = await pool.query('SELECT * FROM chat_conversations WHERE direct_key = ? LIMIT 1', [directKey]);
           if (dup) {
             const [payload] = await buildConversationPayload([dup], callerId);
-            return res.status(200).json({ success: true, data: payload });
+            return res.status(200).json({ success: true, data: payload, conversation: payload });
           }
         }
         throw txErr;
@@ -449,7 +506,7 @@ async function createConversation(req, res, next) {
       const [[created]] = await pool.query('SELECT * FROM chat_conversations WHERE id = ? LIMIT 1', [convId]);
       const [payload] = await buildConversationPayload([created], callerId);
       broadcastToStaffIds([callerId, targetId], 'conversation.updated', { conversation: payload });
-      return res.status(201).json({ success: true, data: payload });
+      return res.status(201).json({ success: true, data: payload, conversation: payload });
     }
 
     if (type === 'group') {
@@ -465,7 +522,8 @@ async function createConversation(req, res, next) {
         return res.status(400).json({ success: false, message: 'A group must have at least 2 people including the creator.' });
       }
 
-      const convId = uid('c');
+      const rawGroupId = String(req.body?.id || '').trim().replace(/[^a-zA-Z0-9_:-]/g, '').slice(0, 40);
+      const convId = rawGroupId || uid('c');
       const sysMsgId = uid('m');
       const conn = await pool.getConnection();
       try {
@@ -502,7 +560,7 @@ async function createConversation(req, res, next) {
 
       const [[created]] = await pool.query('SELECT * FROM chat_conversations WHERE id = ? LIMIT 1', [convId]);
       const [payload] = await buildConversationPayload([created], callerId);
-      return res.status(201).json({ success: true, data: payload });
+      return res.status(201).json({ success: true, data: payload, conversation: payload });
     }
 
     return res.status(400).json({ success: false, message: 'Invalid conversation type.' });
@@ -526,7 +584,7 @@ async function getConversation(req, res, next) {
     if (!mem) return res.status(403).json({ success: false, message: 'You are not a member of this conversation.' });
 
     const [payload] = await buildConversationPayload([conv], callerId);
-    return res.status(200).json({ success: true, data: payload });
+    return res.status(200).json({ success: true, data: payload, conversation: payload });
   } catch (err) {
     next(err);
   }
@@ -566,7 +624,7 @@ async function addMembers(req, res, next) {
     }
 
     const [payload] = await buildConversationPayload([conv], callerId);
-    return res.status(200).json({ success: true, data: payload });
+    return res.status(200).json({ success: true, data: payload, conversation: payload });
   } catch (err) {
     next(err);
   }
@@ -652,12 +710,14 @@ async function listMessages(req, res, next) {
 
     const hasMore = rows.length > limit;
     const slice = hasMore ? rows.slice(0, limit) : rows;
-    const data = await hydrateMessages(slice);
+    const nextCursor = hasMore ? slice[slice.length - 1].id : null;
+    const ordered = [...slice].reverse();
+    const data = await hydrateMessages(ordered);
 
     return res.status(200).json({
       success: true,
       data,
-      nextCursor: hasMore ? slice[slice.length - 1].id : null,
+      nextCursor,
     });
   } catch (err) {
     next(err);
@@ -683,7 +743,7 @@ async function sendMessage(req, res, next) {
     }
 
     const b = req.body || {};
-    const clientId = String(req.headers['idempotency-key'] || b.clientId || '').trim().slice(0, 80) || null;
+    const clientId = String(req.headers['idempotency-key'] || b.clientId || b.id || '').trim().slice(0, 80) || null;
     if (clientId) {
       const [[existing]] = await pool.query(
         'SELECT * FROM chat_messages WHERE conversation_id = ? AND sender_id = ? AND client_id = ? LIMIT 1',
@@ -691,7 +751,7 @@ async function sendMessage(req, res, next) {
       );
       if (existing) {
         const [hydrated] = await hydrateMessages([existing]);
-        return res.status(200).json({ success: true, data: hydrated });
+        return res.status(200).json({ success: true, data: hydrated, message: hydrated });
       }
     }
 
@@ -727,7 +787,7 @@ async function sendMessage(req, res, next) {
         [msgId, convId, callerId, type, caption || null, fileId, clientId]
       );
     } else if (type === 'location') {
-      const loc = b.location || {};
+      const loc = b.loc || b.location || {};
       const lat = Number(loc.lat);
       const lng = Number(loc.lng);
       if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lng) || lng < -180 || lng > 180) {
@@ -741,12 +801,14 @@ async function sendMessage(req, res, next) {
       );
     } else if (type === 'poll') {
       const poll = b.poll || {};
-      const question = String(poll.question || '').trim();
+      const question = String(poll.q ?? poll.question ?? '').trim();
       if (!question || question.length > 160) {
         return res.status(400).json({ success: false, message: 'Poll question must be 1 to 160 characters.' });
       }
       const rawOpts = Array.isArray(poll.options)
-        ? poll.options.map((o) => String(o || '').trim()).filter(Boolean)
+        ? poll.options
+            .map((o) => String((typeof o === 'object' && o !== null ? (o.t ?? o.text ?? '') : o) || '').trim())
+            .filter(Boolean)
         : [];
       if (rawOpts.length < 2 || rawOpts.length > 6) {
         return res.status(400).json({ success: false, message: 'Poll must have 2 to 6 options.' });
@@ -795,7 +857,7 @@ async function sendMessage(req, res, next) {
     const [hydrated] = await hydrateMessages([saved]);
     const memberIds = await getConvMemberIds(convId);
     broadcastToStaffIds(memberIds, 'message.new', { conversationId: convId, message: hydrated });
-    return res.status(201).json({ success: true, data: hydrated });
+    return res.status(201).json({ success: true, data: hydrated, message: hydrated });
   } catch (err) {
     next(err);
   }
@@ -896,7 +958,9 @@ async function votePoll(req, res, next) {
 
     const [[updated]] = await pool.query('SELECT * FROM chat_messages WHERE id = ? LIMIT 1', [msgId]);
     const [hydrated] = await hydrateMessages([updated]);
-    return res.status(200).json({ success: true, data: hydrated.poll });
+    const memberIds = await getConvMemberIds(msg.conversation_id);
+    broadcastToStaffIds(memberIds, 'poll.updated', { conversationId: msg.conversation_id, messageId: msgId, poll: hydrated.poll });
+    return res.status(200).json({ success: true, data: hydrated.poll, poll: hydrated.poll });
   } catch (err) {
     next(err);
   }
@@ -924,7 +988,7 @@ async function closePoll(req, res, next) {
     const [hydrated] = await hydrateMessages([updated]);
     const memberIds = await getConvMemberIds(msg.conversation_id);
     broadcastToStaffIds(memberIds, 'poll.updated', { conversationId: msg.conversation_id, messageId: msgId, poll: hydrated.poll });
-    return res.status(200).json({ success: true, data: hydrated.poll });
+    return res.status(200).json({ success: true, data: hydrated.poll, poll: hydrated.poll });
   } catch (err) {
     next(err);
   }
@@ -1042,19 +1106,33 @@ async function uploadChatFile(req, res, next) {
   try {
     await ensureChatTables();
     const callerId = Number(req.staff.id);
-    const file = req.file;
-    if (!file) {
-      return res.status(400).json({ success: false, message: 'File is required (field name: file).' });
+    let buffer = req.file ? req.file.buffer : null;
+    let originalName = req.file ? req.file.originalname : null;
+    let width = req.body?.w != null ? Number(req.body.w) : null;
+    let height = req.body?.h != null ? Number(req.body.h) : null;
+
+    if (!buffer && req.body && typeof req.body.data === 'string' && req.body.data.length > 0) {
+      const rawData = req.body.data;
+      const commaIdx = rawData.indexOf(',');
+      const b64 = rawData.startsWith('data:') && commaIdx !== -1 ? rawData.slice(commaIdx + 1) : rawData;
+      buffer = Buffer.from(b64, 'base64');
+      originalName = String(req.body.name || 'file');
     }
 
-    const detectedMime = sniffMimeFromBuffer(file.buffer, file.originalname);
+    if (!buffer || buffer.length === 0) {
+      return res.status(400).json({ success: false, message: 'File is required (multipart field "file" or JSON base64 "data").' });
+    }
+
+    const cleanName = String(originalName || 'file').slice(0, 255);
+    const fileSize = buffer.length;
+    const detectedMime = sniffMimeFromBuffer(buffer, cleanName);
     if (!detectedMime || detectedMime === 'BLOCKED_EXE') {
       return res.status(415).json({ success: false, message: 'File type not allowed.' });
     }
 
     const isImg = detectedMime.startsWith('image/');
     const maxBytes = isImg ? MAX_IMAGE_BYTES : MAX_DOC_BYTES;
-    if (file.size > maxBytes) {
+    if (fileSize > maxBytes) {
       return res.status(413).json({
         success: false,
         message: `File too large. Maximum allowed is ${Math.round(maxBytes / (1024 * 1024))} MB.`,
@@ -1063,25 +1141,30 @@ async function uploadChatFile(req, res, next) {
 
     fs.mkdirSync(CHAT_UPLOAD_DIR, { recursive: true });
     const fileId = uid('f');
-    const safeExt = path.extname(file.originalname || '').replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12);
+    const safeExt = path.extname(cleanName).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12);
     const storageKey = `${fileId}${safeExt}`;
-    fs.writeFileSync(path.join(CHAT_UPLOAD_DIR, storageKey), file.buffer);
+    fs.writeFileSync(path.join(CHAT_UPLOAD_DIR, storageKey), buffer);
+
+    const safeW = Number.isFinite(width) && width > 0 ? Math.round(width) : null;
+    const safeH = Number.isFinite(height) && height > 0 ? Math.round(height) : null;
 
     await pool.query(
-      `INSERT INTO chat_files (id, uploaded_by, name, mime, size, storage_key)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [fileId, callerId, String(file.originalname || 'file').slice(0, 255), detectedMime, file.size, storageKey]
+      `INSERT INTO chat_files (id, uploaded_by, name, mime, size, width, height, storage_key)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [fileId, callerId, cleanName, detectedMime, fileSize, safeW, safeH, storageKey]
     );
 
     const payload = {
       id: fileId,
-      name: String(file.originalname || 'file').slice(0, 255),
+      name: cleanName,
       mime: detectedMime,
-      size: file.size,
+      size: fileSize,
+      ...(safeW != null ? { width: safeW } : {}),
+      ...(safeH != null ? { height: safeH } : {}),
       url: `/chat/files/${fileId}`,
     };
 
-    return res.status(201).json({ success: true, data: payload, ...payload });
+    return res.status(201).json({ success: true, file: payload, data: payload, ...payload });
   } catch (err) {
     next(err);
   }

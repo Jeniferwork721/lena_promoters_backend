@@ -49,7 +49,7 @@ function removeClient(staffId, socket) {
 
 function broadcastToStaffIds(staffIds, event, payload) {
   if (!Array.isArray(staffIds) || staffIds.length === 0) return;
-  const msg = { event, type: event, data: payload, payload };
+  const msg = { type: event, ...(payload || {}) };
   const uniqueIds = new Set(staffIds.map((id) => String(id)));
   for (const id of uniqueIds) {
     const set = clientsByStaffId.get(id);
