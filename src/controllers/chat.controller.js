@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { pool } = require('../config/db');
+const { broadcastToStaffIds } = require('../services/chatWs.service');
 
 const CHAT_UPLOAD_DIR = path.join(__dirname, '..', '..', 'uploads', 'chat');
 const MAX_IMAGE_BYTES = Number(process.env.CHAT_MAX_IMAGE_BYTES || 5 * 1024 * 1024);
@@ -121,6 +122,27 @@ function checkRateLimit(staffId) {
   arr.push(now);
   sendRateMap.set(key, arr);
   return true;
+}
+
+async function resolveStaffId(rawId) {
+  if (rawId == null) return null;
+  const s = String(rawId).trim();
+  if (!s) return null;
+  const stripped = s.replace(/^emp_/i, '');
+  if (/^\d+$/.test(stripped)) return Number(stripped);
+  const [[row]] = await pool.query(
+    'SELECT id FROM staff_users WHERE employee_id = ? AND is_active = 1 LIMIT 1',
+    [s]
+  );
+  return row ? Number(row.id) : null;
+}
+
+async function getConvMemberIds(convId) {
+  const [rows] = await pool.query(
+    'SELECT person_id FROM chat_members WHERE conversation_id = ? AND left_at IS NULL',
+    [convId]
+  );
+  return rows.map((r) => String(r.person_id));
 }
 
 async function getMembership(convId, staffId) {
@@ -373,7 +395,8 @@ async function createConversation(req, res, next) {
     const { type, personId, name, memberIds } = req.body || {};
 
     if (type === 'direct') {
-      const targetId = Number(personId);
+      const rawTarget = personId ?? (Array.isArray(memberIds) ? memberIds[0] : null);
+      const targetId = await resolveStaffId(rawTarget);
       if (!targetId || targetId === callerId) {
         return res.status(400).json({ success: false, message: 'Valid recipient personId is required.' });
       }
@@ -425,6 +448,7 @@ async function createConversation(req, res, next) {
 
       const [[created]] = await pool.query('SELECT * FROM chat_conversations WHERE id = ? LIMIT 1', [convId]);
       const [payload] = await buildConversationPayload([created], callerId);
+      broadcastToStaffIds([callerId, targetId], 'conversation.updated', { conversation: payload });
       return res.status(201).json({ success: true, data: payload });
     }
 
@@ -433,8 +457,10 @@ async function createConversation(req, res, next) {
       if (!cleanName || cleanName.length > 60) {
         return res.status(400).json({ success: false, message: 'Group name must be 1 to 60 characters.' });
       }
-      const rawIds = Array.isArray(memberIds) ? memberIds.map((x) => Number(x)).filter((n) => n > 0 && n !== callerId) : [];
-      const uniqueOthers = [...new Set(rawIds)];
+      const resolvedIds = await Promise.all(
+        (Array.isArray(memberIds) ? memberIds : []).map((x) => resolveStaffId(x))
+      );
+      const uniqueOthers = [...new Set(resolvedIds.filter((n) => n > 0 && n !== callerId))];
       if (uniqueOthers.length < 1) {
         return res.status(400).json({ success: false, message: 'A group must have at least 2 people including the creator.' });
       }
@@ -767,6 +793,8 @@ async function sendMessage(req, res, next) {
 
     const [[saved]] = await pool.query('SELECT * FROM chat_messages WHERE id = ? LIMIT 1', [msgId]);
     const [hydrated] = await hydrateMessages([saved]);
+    const memberIds = await getConvMemberIds(convId);
+    broadcastToStaffIds(memberIds, 'message.new', { conversationId: convId, message: hydrated });
     return res.status(201).json({ success: true, data: hydrated });
   } catch (err) {
     next(err);
@@ -798,6 +826,8 @@ async function deleteMessage(req, res, next) {
 
     const [[updated]] = await pool.query('SELECT * FROM chat_messages WHERE id = ? LIMIT 1', [msgId]);
     const [hydrated] = await hydrateMessages([updated]);
+    const memberIds = await getConvMemberIds(msg.conversation_id);
+    broadcastToStaffIds(memberIds, 'message.deleted', { conversationId: msg.conversation_id, messageId: msgId });
     return res.status(200).json({ success: true, data: hydrated });
   } catch (err) {
     next(err);
@@ -892,6 +922,8 @@ async function closePoll(req, res, next) {
     await pool.query('UPDATE chat_messages SET poll_closed = 1, updated_at = NOW(3) WHERE id = ?', [msgId]);
     const [[updated]] = await pool.query('SELECT * FROM chat_messages WHERE id = ? LIMIT 1', [msgId]);
     const [hydrated] = await hydrateMessages([updated]);
+    const memberIds = await getConvMemberIds(msg.conversation_id);
+    broadcastToStaffIds(memberIds, 'poll.updated', { conversationId: msg.conversation_id, messageId: msgId, poll: hydrated.poll });
     return res.status(200).json({ success: true, data: hydrated.poll });
   } catch (err) {
     next(err);
@@ -927,7 +959,10 @@ async function markRead(req, res, next) {
       [readTs, convId, callerId]
     );
 
-    return res.status(200).json({ success: true, data: { conversationId: convId, readAt: toIso(readTs) } });
+    const readAtIso = toIso(readTs);
+    const memberIds = await getConvMemberIds(convId);
+    broadcastToStaffIds(memberIds, 'read.updated', { conversationId: convId, personId: String(callerId), readAt: readAtIso });
+    return res.status(200).json({ success: true, data: { conversationId: convId, readAt: readAtIso } });
   } catch (err) {
     next(err);
   }

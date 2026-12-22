@@ -9,6 +9,7 @@ const routes = require('./src/routes');
 const errorHandler = require('./src/middlewares/errorHandler');
 const { initializeDatabase } = require('./src/config/db');
 const { initGreetingsScheduler } = require('./src/services/greetings.service');
+const { attachChatWebSocket } = require('./src/services/chatWs.service');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -68,7 +69,7 @@ app.use((req, res) => {
 app.use(errorHandler);
 
 // Start Server and Initialize Database
-app.listen(PORT, async () => {
+const server = app.listen(PORT, async () => {
   console.log(`🚀 Lena Promoters Backend running on http://localhost:${PORT}`);
   console.log(`📡 Base API URL: http://localhost:${PORT}/api/v1`);
   
@@ -78,3 +79,5 @@ app.listen(PORT, async () => {
   // Initialize Daily Automated Greetings Scheduler (08:00 AM IST)
   initGreetingsScheduler();
 });
+
+attachChatWebSocket(server);
