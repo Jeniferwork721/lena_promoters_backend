@@ -185,7 +185,7 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
       return;
     }
 
-    // Allowed if ASKEVA_ALLOW_ALL_STAFF=true, employee has 'askeva_auto_send' permission, or matches allowlist (default LP-EMP-112)
+    // Allowed if ASKEVA_ALLOW_ALL_STAFF=true, employee has 'askeva_auto_send' permission, or matches env allowlist
     if (String(process.env.ASKEVA_ALLOW_ALL_STAFF || '').toLowerCase() !== 'true') {
       if (!staffId) return;
       const [staffRows] = await pool.query(
@@ -212,7 +212,7 @@ async function processNewCustomerAutoMessages(syncedLogs = [], staffId = null) {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-      const allowedEmpIds = String(process.env.ASKEVA_ALLOWED_EMPLOYEE_IDS || 'LP-EMP-112')
+      const allowedEmpIds = String(process.env.ASKEVA_ALLOWED_EMPLOYEE_IDS || '')
         .split(',')
         .map((s) => s.trim().toUpperCase())
         .filter(Boolean);

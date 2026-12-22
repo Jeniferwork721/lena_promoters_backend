@@ -6,11 +6,17 @@ const { postAskEva, buildAskEvaTemplatePayload } = require('../services/askevaAu
  */
 async function sendAskEvaTemplate(req, res, next) {
   try {
-    const staffName = String(req.staff?.fullName || req.staff?.name || '').toLowerCase();
-    if (!staffName.includes('jenifer')) {
+    const roleUpper = String(req.staff?.role || '').toUpperCase();
+    const perms = Array.isArray(req.staff?.permissions)
+      ? req.staff.permissions
+      : (typeof req.staff?.permissions === 'string' ? JSON.parse(req.staff.permissions || '[]') : []);
+    const isAllowed = ['ADMIN', 'SUPER_ADMIN', 'MD'].includes(roleUpper) ||
+      perms.includes('*') ||
+      perms.includes('askeva_auto_send');
+    if (!isAllowed) {
       return res.status(403).json({
         success: false,
-        message: 'Access denied: AskEva WhatsApp option is currently enabled for Jenifer only.',
+        message: 'Access denied: AskEva WhatsApp permission is required.',
       });
     }
 
