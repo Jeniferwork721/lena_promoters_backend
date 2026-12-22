@@ -104,6 +104,19 @@ async function ensureChatTables() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
 
+  const [legacyDirects] = await pool.query(
+    `SELECT id, direct_key FROM chat_conversations WHERE type = 'direct' AND id NOT LIKE 'd:%' AND direct_key IS NOT NULL`
+  );
+  for (const ld of legacyDirects) {
+    const parts = String(ld.direct_key).split('|').filter(Boolean);
+    if (parts.length === 2) {
+      const newId = 'd:' + [String(parts[0]), String(parts[1])].sort().join('|');
+      await pool.query('UPDATE IGNORE chat_conversations SET id = ? WHERE id = ?', [newId, ld.id]);
+      await pool.query('UPDATE IGNORE chat_members SET conversation_id = ? WHERE conversation_id = ?', [newId, ld.id]);
+      await pool.query('UPDATE IGNORE chat_messages SET conversation_id = ? WHERE conversation_id = ?', [newId, ld.id]);
+    }
+  }
+
   tablesEnsured = true;
 }
 
@@ -159,6 +172,15 @@ async function ensureDirectConversationByConvId(convId, callerId) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
+    const [[existingByKey]] = await conn.query(
+      'SELECT id FROM chat_conversations WHERE direct_key = ? LIMIT 1',
+      [directKey]
+    );
+    if (existingByKey && existingByKey.id !== convId) {
+      await conn.query('UPDATE IGNORE chat_conversations SET id = ? WHERE id = ?', [convId, existingByKey.id]);
+      await conn.query('UPDATE IGNORE chat_members SET conversation_id = ? WHERE conversation_id = ?', [convId, existingByKey.id]);
+      await conn.query('UPDATE IGNORE chat_messages SET conversation_id = ? WHERE conversation_id = ?', [convId, existingByKey.id]);
+    }
     await conn.query(
       `INSERT IGNORE INTO chat_conversations (id, type, name, direct_key, created_by)
        VALUES (?, 'direct', NULL, ?, ?)`,
@@ -756,7 +778,8 @@ async function sendMessage(req, res, next) {
     }
 
     const type = String(b.type || '').trim();
-    const msgId = uid('m');
+    const rawMsgId = String(b.id || '').trim();
+    const msgId = /^[a-zA-Z0-9_-]{4,40}$/.test(rawMsgId) ? rawMsgId : uid('m');
 
     if (type === 'text') {
       const text = String(b.text || '').trim();
