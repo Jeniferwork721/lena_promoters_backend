@@ -5,7 +5,7 @@ const { pool } = require('../config/db');
 const { broadcastToStaffIds } = require('../services/chatWs.service');
 
 const CHAT_UPLOAD_DIR = path.join(__dirname, '..', '..', 'uploads', 'chat');
-const MAX_IMAGE_BYTES = Number(process.env.CHAT_MAX_IMAGE_BYTES || 5 * 1024 * 1024);
+const MAX_IMAGE_BYTES = Number(process.env.CHAT_MAX_IMAGE_BYTES || 10 * 1024 * 1024);
 const MAX_DOC_BYTES = Number(process.env.CHAT_MAX_DOC_BYTES || 10 * 1024 * 1024);
 const RATE_LIMIT_PER_MIN = 30;
 
@@ -223,6 +223,18 @@ async function hydrateMessages(rawMsgs) {
 
   const fileIds = [...new Set(rawMsgs.map((m) => m.file_id).filter(Boolean))];
   const pollMsgIds = [...new Set(rawMsgs.filter((m) => m.type === 'poll').map((m) => m.id))];
+  const senderIds = [...new Set(rawMsgs.map((m) => m.sender_id).filter((id) => id != null))];
+
+  const senderNameMap = new Map();
+  if (senderIds.length > 0) {
+    const [staffRows] = await pool.query(
+      'SELECT id, full_name FROM staff_users WHERE id IN (?)',
+      [senderIds]
+    );
+    for (const s of staffRows) {
+      senderNameMap.set(String(s.id), s.full_name || '');
+    }
+  }
 
   const fileMap = new Map();
   if (fileIds.length > 0) {
@@ -236,8 +248,8 @@ async function hydrateMessages(rawMsgs) {
         name: f.name,
         mime: f.mime,
         size: Number(f.size),
-        ...(f.width != null ? { width: Number(f.width) } : {}),
-        ...(f.height != null ? { height: Number(f.height) } : {}),
+        ...(f.width != null ? { w: Number(f.width), width: Number(f.width) } : {}),
+        ...(f.height != null ? { h: Number(f.height), height: Number(f.height) } : {}),
         url: `/chat/files/${f.id}`,
       });
     }
@@ -274,6 +286,7 @@ async function hydrateMessages(rawMsgs) {
       type: m.type,
       senderId: m.sender_id != null ? String(m.sender_id) : null,
       from: m.sender_id != null ? String(m.sender_id) : 'system',
+      fromName: m.sender_id != null ? (senderNameMap.get(String(m.sender_id)) || '') : 'System',
       createdAt: toIso(m.created_at),
       at: atMs,
     };
@@ -420,7 +433,7 @@ async function listConversations(req, res, next) {
   try {
     await ensureChatTables();
     const callerId = req.staff.id;
-    const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '50'), 10) || 50));
+    const limit = Math.min(300, Math.max(1, parseInt(String(req.query.limit || '50'), 10) || 50));
     const before = String(req.query.before || '').trim();
 
     let beforeTs = null;
@@ -542,6 +555,9 @@ async function createConversation(req, res, next) {
       const uniqueOthers = [...new Set(resolvedIds.filter((n) => n > 0 && n !== callerId))];
       if (uniqueOthers.length < 1) {
         return res.status(400).json({ success: false, message: 'A group must have at least 2 people including the creator.' });
+      }
+      if (uniqueOthers.length + 1 > 200) {
+        return res.status(400).json({ success: false, message: 'A group can have at most 200 people.' });
       }
 
       const rawGroupId = String(req.body?.id || '').trim().replace(/[^a-zA-Z0-9_:-]/g, '').slice(0, 40);
@@ -682,7 +698,12 @@ async function removeMember(req, res, next) {
     );
 
     const [payload] = await buildConversationPayload([conv], callerId);
-    return res.status(200).json({ success: true, data: payload });
+    const remainingIds = await getConvMemberIds(convId);
+    broadcastToStaffIds([targetId], 'conversation.updated', { id: convId, conversation: null, removed: String(targetId) });
+    if (remainingIds.length > 0) {
+      broadcastToStaffIds(remainingIds, 'conversation.updated', { conversation: payload });
+    }
+    return res.status(200).json({ success: true, ok: true, data: payload, conversation: payload });
   } catch (err) {
     next(err);
   }
@@ -702,7 +723,7 @@ async function listMessages(req, res, next) {
       return res.status(403).json({ success: false, message: 'You are not a member of this conversation.' });
     }
 
-    const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '50'), 10) || 50));
+    const limit = Math.min(300, Math.max(1, parseInt(String(req.query.limit || '50'), 10) || 50));
     const before = String(req.query.before || '').trim();
 
     let beforeSeq = null;
@@ -739,6 +760,7 @@ async function listMessages(req, res, next) {
     return res.status(200).json({
       success: true,
       data,
+      hasMore,
       nextCursor,
     });
   } catch (err) {
@@ -913,7 +935,7 @@ async function deleteMessage(req, res, next) {
     const [hydrated] = await hydrateMessages([updated]);
     const memberIds = await getConvMemberIds(msg.conversation_id);
     broadcastToStaffIds(memberIds, 'message.deleted', { conversationId: msg.conversation_id, messageId: msgId });
-    return res.status(200).json({ success: true, data: hydrated });
+    return res.status(200).json({ success: true, ok: true, data: hydrated });
   } catch (err) {
     next(err);
   }
@@ -1047,9 +1069,8 @@ async function markRead(req, res, next) {
     );
 
     const readAtIso = toIso(readTs);
-    const memberIds = await getConvMemberIds(convId);
-    broadcastToStaffIds(memberIds, 'read.updated', { conversationId: convId, personId: String(callerId), readAt: readAtIso });
-    return res.status(200).json({ success: true, data: { conversationId: convId, readAt: readAtIso } });
+    broadcastToStaffIds([callerId], 'read.updated', { conversationId: convId, personId: String(callerId), readAt: readAtIso });
+    return res.status(200).json({ success: true, ok: true, data: { conversationId: convId, readAt: readAtIso } });
   } catch (err) {
     next(err);
   }
@@ -1092,33 +1113,47 @@ async function getUnread(req, res, next) {
   }
 }
 
-function sniffMimeFromBuffer(buf, originalName) {
+function sniffMimeFromBuffer(buf, originalName, declaredMime) {
   if (!buf || buf.length < 4) return null;
   // Refuse executables (PE/MZ, ELF, Mach-O, shell shebang)
   if (buf[0] === 0x4d && buf[1] === 0x5a) return 'BLOCKED_EXE';
   if (buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) return 'BLOCKED_EXE';
   if (buf[0] === 0x23 && buf[1] === 0x21) return 'BLOCKED_EXE';
 
+  const ext = path.extname(originalName || '').toLowerCase();
+  const decl = String(declaredMime || '').toLowerCase().split(';')[0].trim();
+
   if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
   if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.length >= 6 && (buf.toString('ascii', 0, 6) === 'GIF87a' || buf.toString('ascii', 0, 6) === 'GIF89a')) return 'image/gif';
   if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
   if (buf.toString('ascii', 0, 4) === '%PDF') return 'application/pdf';
+  if (buf.length >= 5 && buf.toString('ascii', 0, 5) === '{\\rtf') return 'application/rtf';
+
+  // Audio / Voice: Ogg (OggS), WebM (EBML 1A 45 DF A3), M4A/MP4 (ftyp at offset 4)
+  if (buf.toString('ascii', 0, 4) === 'OggS') return 'audio/ogg';
+  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return 'audio/webm';
+  if (buf.length >= 8 && buf.toString('ascii', 4, 8) === 'ftyp') return 'audio/mp4';
+
   if (buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) {
-    const ext = path.extname(originalName || '').toLowerCase();
     if (ext === '.docx') return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
     if (ext === '.xlsx') return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
     if (ext === '.pptx') return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+    if (ext === '.odt') return 'application/vnd.oasis.opendocument.text';
+    if (ext === '.ods') return 'application/vnd.oasis.opendocument.spreadsheet';
     return 'application/zip';
   }
   if (buf[0] === 0xd0 && buf[1] === 0xcf && buf[2] === 0x11 && buf[3] === 0xe0) {
-    const ext = path.extname(originalName || '').toLowerCase();
     if (ext === '.xls') return 'application/vnd.ms-excel';
     if (ext === '.ppt') return 'application/vnd.ms-powerpoint';
     return 'application/msword';
   }
-  const ext = path.extname(originalName || '').toLowerCase();
   if (ext === '.csv') return 'text/csv';
   if (ext === '.txt') return 'text/plain';
+  if (ext === '.rtf') return 'application/rtf';
+  if (ext === '.webm' || decl === 'audio/webm') return 'audio/webm';
+  if (ext === '.ogg' || decl === 'audio/ogg') return 'audio/ogg';
+  if (ext === '.m4a' || decl === 'audio/mp4') return 'audio/mp4';
   return null;
 }
 
@@ -1148,7 +1183,7 @@ async function uploadChatFile(req, res, next) {
 
     const cleanName = String(originalName || 'file').slice(0, 255);
     const fileSize = buffer.length;
-    const detectedMime = sniffMimeFromBuffer(buffer, cleanName);
+    const detectedMime = sniffMimeFromBuffer(buffer, cleanName, req.body?.mime || req.file?.mimetype);
     if (!detectedMime || detectedMime === 'BLOCKED_EXE') {
       return res.status(415).json({ success: false, message: 'File type not allowed.' });
     }
@@ -1182,8 +1217,8 @@ async function uploadChatFile(req, res, next) {
       name: cleanName,
       mime: detectedMime,
       size: fileSize,
-      ...(safeW != null ? { width: safeW } : {}),
-      ...(safeH != null ? { height: safeH } : {}),
+      ...(safeW != null ? { w: safeW, width: safeW } : {}),
+      ...(safeH != null ? { h: safeH, height: safeH } : {}),
       url: `/chat/files/${fileId}`,
     };
 
@@ -1226,11 +1261,12 @@ async function getChatFile(req, res, next) {
       return res.status(404).json({ success: false, message: 'File missing on storage.' });
     }
 
-    const isImg = String(fRow.mime).startsWith('image/');
+    const mimeStr = String(fRow.mime || '');
+    const isInline = mimeStr.startsWith('image/') || mimeStr.startsWith('audio/');
     res.setHeader('Content-Type', fRow.mime);
     res.setHeader(
       'Content-Disposition',
-      `${isImg ? 'inline' : 'attachment'}; filename="${String(fRow.name).replace(/"/g, '')}"`
+      `${isInline ? 'inline' : 'attachment'}; filename="${String(fRow.name).replace(/"/g, '')}"`
     );
     return res.sendFile(fullPath);
   } catch (err) {
