@@ -1,12 +1,17 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 const { pool } = require('../config/db');
 const { broadcastToStaffIds } = require('../services/chatWs.service');
+
+let sharp = null;
+try { sharp = require('sharp'); } catch (_) {}
 
 const CHAT_UPLOAD_DIR = path.join(__dirname, '..', '..', 'uploads', 'chat');
 const MAX_IMAGE_BYTES = Number(process.env.CHAT_MAX_IMAGE_BYTES || 10 * 1024 * 1024);
 const MAX_DOC_BYTES = Number(process.env.CHAT_MAX_DOC_BYTES || 10 * 1024 * 1024);
+const CHAT_MEDIA_RETENTION_DAYS = Number(process.env.CHAT_MEDIA_RETENTION_DAYS || 7);
 const RATE_LIMIT_PER_MIN = 30;
 
 // In-memory sliding window rate limiter: staffId -> [timestamps]
@@ -1200,8 +1205,35 @@ async function uploadChatFile(req, res, next) {
     fs.mkdirSync(CHAT_UPLOAD_DIR, { recursive: true });
     const fileId = uid('f');
     const safeExt = path.extname(cleanName).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12);
-    const storageKey = `${fileId}${safeExt}`;
-    fs.writeFileSync(path.join(CHAT_UPLOAD_DIR, storageKey), buffer);
+    let storageKey = `${fileId}${safeExt}`;
+    let saveBuf = buffer;
+
+    if (sharp && (detectedMime === 'image/jpeg' || detectedMime === 'image/png' || detectedMime === 'image/webp')) {
+      try {
+        let pipeline = sharp(buffer).rotate().resize(1600, 1600, { fit: 'inside', withoutEnlargement: true });
+        if (detectedMime === 'image/jpeg') pipeline = pipeline.jpeg({ quality: 80, mozjpeg: true });
+        else if (detectedMime === 'image/webp') pipeline = pipeline.webp({ quality: 80 });
+        else if (detectedMime === 'image/png') pipeline = pipeline.png({ compressionLevel: 9 });
+        const compressedImg = await pipeline.toBuffer();
+        if (compressedImg.length < saveBuf.length) {
+          saveBuf = compressedImg;
+        }
+      } catch (_) {}
+    }
+
+    let finalMime = detectedMime;
+    if (!finalMime.startsWith('image/') && !finalMime.startsWith('audio/')) {
+      try {
+        const gz = zlib.gzipSync(saveBuf, { level: 6 });
+        if (gz.length < saveBuf.length * 0.95) {
+          saveBuf = gz;
+          storageKey = `${storageKey}.gz`;
+        }
+      } catch (_) {}
+    }
+
+    fs.writeFileSync(path.join(CHAT_UPLOAD_DIR, storageKey), saveBuf);
+    const savedSize = saveBuf.length;
 
     const safeW = Number.isFinite(width) && width > 0 ? Math.round(width) : null;
     const safeH = Number.isFinite(height) && height > 0 ? Math.round(height) : null;
@@ -1209,14 +1241,14 @@ async function uploadChatFile(req, res, next) {
     await pool.query(
       `INSERT INTO chat_files (id, uploaded_by, name, mime, size, width, height, storage_key)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [fileId, callerId, cleanName, detectedMime, fileSize, safeW, safeH, storageKey]
+      [fileId, callerId, cleanName, finalMime, savedSize, safeW, safeH, storageKey]
     );
 
     const payload = {
       id: fileId,
       name: cleanName,
-      mime: detectedMime,
-      size: fileSize,
+      mime: finalMime,
+      size: savedSize,
       ...(safeW != null ? { w: safeW, width: safeW } : {}),
       ...(safeH != null ? { h: safeH, height: safeH } : {}),
       url: `/chat/files/${fileId}`,
@@ -1268,6 +1300,10 @@ async function getChatFile(req, res, next) {
       'Content-Disposition',
       `${isInline ? 'inline' : 'attachment'}; filename="${String(fRow.name).replace(/"/g, '')}"`
     );
+    if (String(fRow.storage_key || '').endsWith('.gz')) {
+      const gzBuf = fs.readFileSync(fullPath);
+      return res.send(zlib.gunzipSync(gzBuf));
+    }
     return res.sendFile(fullPath);
   } catch (err) {
     next(err);
@@ -1324,6 +1360,47 @@ async function syncChat(req, res, next) {
   }
 }
 
+async function cleanupExpiredChatMedia() {
+  try {
+    await ensureChatTables();
+    const [expired] = await pool.query(
+      `SELECT id, storage_key FROM chat_files
+       WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY)`,
+      [CHAT_MEDIA_RETENTION_DAYS]
+    );
+    if (!expired || expired.length === 0) return;
+
+    for (const f of expired) {
+      try {
+        const fullPath = path.join(CHAT_UPLOAD_DIR, f.storage_key);
+        if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+      } catch (_) {}
+    }
+
+    const ids = expired.map((f) => f.id);
+    await pool.query(
+      `UPDATE chat_messages
+       SET type = IF(type IN ('image', 'file'), 'text', type),
+           file_id = NULL,
+           text = CASE
+             WHEN text IS NULL OR text = '' THEN '[Media expired after 7 days]'
+             ELSE CONCAT(text, ' (Media expired)')
+           END
+       WHERE file_id IN (?)`,
+      [ids]
+    );
+    await pool.query('DELETE FROM chat_files WHERE id IN (?)', [ids]);
+    console.log(`🧹 [Chat Cleanup] Deleted ${expired.length} expired chat media file(s) (> ${CHAT_MEDIA_RETENTION_DAYS} days)`);
+  } catch (err) {
+    console.error('⚠️ [Chat Cleanup] Error:', err.message);
+  }
+}
+
+function initChatMediaCleanupScheduler() {
+  setTimeout(() => { cleanupExpiredChatMedia(); }, 30 * 1000);
+  setInterval(() => { cleanupExpiredChatMedia(); }, 6 * 60 * 60 * 1000);
+}
+
 module.exports = {
   getPeople,
   listConversations,
@@ -1341,4 +1418,5 @@ module.exports = {
   uploadChatFile,
   getChatFile,
   syncChat,
+  initChatMediaCleanupScheduler,
 };
