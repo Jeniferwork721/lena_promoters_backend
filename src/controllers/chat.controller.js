@@ -422,8 +422,7 @@ async function getPeople(req, res, next) {
       data: rows.map((r) => ({
         id: String(r.id),
         name: r.name || '',
-        team: r.team || '',
-        designation: r.designation || '',
+        sub: r.team || r.designation || '',
       })),
     });
   } catch (err) {
